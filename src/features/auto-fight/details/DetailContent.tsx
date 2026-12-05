@@ -676,6 +676,7 @@ function ContextualEditView({
           ? { type: activeConditionType }
           : undefined;
     void getContextualSchema({
+      ...workflow.validationProfile,
       rawJson,
       target: { kind: resource.kind, id: resource.id },
       partialInput,
@@ -693,6 +694,7 @@ function ContextualEditView({
       cancelled = true;
     };
   }, [
+    workflow.validationProfile,
     activeConditionType,
     activeStepType,
     draftSha256,
@@ -731,7 +733,7 @@ function ContextualEditView({
     ops: readonly TypedDomainOperation[],
     afterSuccess?: () => void
   ) => {
-    const outcome = await applyOperations(ops);
+    const outcome = await applyOperations(ops, workflow.validationProfile);
     if (outcome.applied) {
       toast.success(t("autofight.editOperationApplied"));
       afterSuccess?.();

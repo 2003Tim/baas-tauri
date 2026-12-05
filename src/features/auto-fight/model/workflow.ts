@@ -77,6 +77,7 @@ export interface RecognitionViewModel {
 }
 
 export interface WorkflowViewModel {
+  readonly validationProfile?: { readonly server: string; readonly language: string };
   readonly id: string;
   readonly name: string;
   readonly summary: string;
@@ -124,14 +125,6 @@ function asNumberTuple(value: unknown): readonly number[] | undefined {
     typeof item === "boolean" ? (item ? 1 : 0) : typeof item === "number" ? Math.trunc(item) : NaN
   );
   return nums.every(Number.isFinite) ? nums : undefined;
-}
-
-function escapePointerToken(token: string): string {
-  return token.replaceAll("~", "~0").replaceAll("/", "~1");
-}
-
-function childPointer(parent: string, key: string | number): string {
-  return `${parent}/${escapePointerToken(String(key))}`;
 }
 
 function summarizeActionStep(raw: Record<string, unknown>): ActionStepViewModel {
@@ -213,78 +206,28 @@ function parseRecognition(raw: unknown): RecognitionViewModel | undefined {
     maxRegion: asNumberTuple(raw.max_ocr_region),
     timeFormat: asNumber(raw.time_format),
   };
+
 }
 
-/**
- * Parses a raw BAAS_Cpp axis JSON string into an immutable WorkflowViewModel without
- * mutating or re-serializing the original JSON bytes, while collecting structural and
- * cross-reference diagnostics aligned with BAAS_Cpp WorkflowParser rules.
- */
-export function parseAxisJsonToViewModel(
+/** Project the document for display. Validation diagnostics come from BAAS_Cpp. */
+export function projectAxisJson(
   rawJsonText: string,
-  workflowId = "local-workflow",
-  fallbackName?: string,
-  externalDiagnostics?: readonly WorkflowDiagnostic[]
-): WorkflowParseOutcome {
+  workflowId: string,
+  fallbackName: string,
+  diagnostics: readonly WorkflowDiagnostic[] = [],
+  validationProfile?: WorkflowViewModel["validationProfile"]
+): WorkflowViewModel | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(rawJsonText);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    return {
-      ok: false,
-      workflow: null,
-      diagnostics: [
-        {
-          severity: "error",
-          code: "JSON_PARSE_ERROR",
-          ruleId: "workflow.json",
-          path: "",
-          message,
-        },
-      ],
-    };
+  } catch {
+    return null;
   }
-
-  if (!isPlainRecord(parsed)) {
-    return {
-      ok: false,
-      workflow: null,
-      diagnostics: [
-        {
-          severity: "error",
-          code: "OBJECT_KIND",
-          ruleId: "workflow.root",
-          path: "",
-          message: "Workflow root must be a JSON object.",
-        },
-      ],
-    };
-  }
-
-  const diagnostics: WorkflowDiagnostic[] = [];
+  if (!isPlainRecord(parsed)) return null;
 
   const battleType = asString(parsed.battle_type) ?? "normal";
-  if (battleType !== "normal" && battleType !== "infinite_assault") {
-    diagnostics.push({
-      severity: "error",
-      code: "FIELD_ENUM",
-      ruleId: "workflow.battle_type",
-      path: "/battle_type",
-      message: `Unsupported battle_type "${battleType}". Expected "normal" or "infinite_assault".`,
-    });
-  }
-
   let formation: FormationViewModel | undefined;
-  if (!isPlainRecord(parsed.formation)) {
-    diagnostics.push({
-      severity: "warning",
-      code: "MISSING_FORMATION",
-      ruleId: "workflow.formation",
-      path: "/formation",
-      message: "Top-level formation block is missing.",
-    });
-  } else {
+  if (isPlainRecord(parsed.formation)) {
     formation = {
       front: asStringArray(parsed.formation.front),
       back: asStringArray(parsed.formation.back),
@@ -302,42 +245,11 @@ export function parseAxisJsonToViewModel(
     };
   }
 
-  const actions: Record<string, ActionViewModel> = {};
-  if (!isPlainRecord(parsed.actions)) {
-    diagnostics.push({
-      severity: "error",
-      code: "MISSING_FIELD",
-      ruleId: "workflow.actions",
-      path: "/actions",
-      message: "Required object field /actions is missing.",
-    });
-  } else {
+  const actions: Record<string, ActionViewModel> = Object.create(null);
+  if (isPlainRecord(parsed.actions)) {
     for (const [actionId, rawAction] of Object.entries(parsed.actions)) {
-      const path = childPointer("/actions", actionId);
-      if (!Array.isArray(rawAction)) {
-        diagnostics.push({
-          severity: "error",
-          code: "FIELD_KIND",
-          ruleId: "workflow.actions",
-          path,
-          message: "Named action must be an array of steps.",
-        });
-        continue;
-      }
-      const steps: ActionStepViewModel[] = [];
-      rawAction.forEach((rawStep, idx) => {
-        if (!isPlainRecord(rawStep)) {
-          diagnostics.push({
-            severity: "error",
-            code: "FIELD_KIND",
-            ruleId: "action.step",
-            path: childPointer(path, idx),
-            message: "Action step must be an object.",
-          });
-          return;
-        }
-        steps.push(summarizeActionStep(rawStep));
-      });
+      if (!Array.isArray(rawAction)) continue;
+      const steps = rawAction.filter(isPlainRecord).map(summarizeActionStep);
       actions[actionId] = {
         id: actionId,
         name: actionId,
@@ -348,28 +260,10 @@ export function parseAxisJsonToViewModel(
     }
   }
 
-  const conditions: Record<string, ConditionViewModel> = {};
-  if (!isPlainRecord(parsed.conditions)) {
-    diagnostics.push({
-      severity: "error",
-      code: "MISSING_FIELD",
-      ruleId: "workflow.conditions",
-      path: "/conditions",
-      message: "Required object field /conditions is missing.",
-    });
-  } else {
+  const conditions: Record<string, ConditionViewModel> = Object.create(null);
+  if (isPlainRecord(parsed.conditions)) {
     for (const [condId, rawCond] of Object.entries(parsed.conditions)) {
-      const path = childPointer("/conditions", condId);
-      if (!isPlainRecord(rawCond)) {
-        diagnostics.push({
-          severity: "error",
-          code: "FIELD_KIND",
-          ruleId: "workflow.conditions",
-          path,
-          message: "Named condition must be an object.",
-        });
-        continue;
-      }
+      if (!isPlainRecord(rawCond)) continue;
       const type = asString(rawCond.type) ?? "unknown";
       const expression = summarizeConditionExpression(type, rawCond);
       const summary = asString(rawCond.desc) ?? expression;
@@ -387,85 +281,21 @@ export function parseAxisJsonToViewModel(
     }
   }
 
-  // Validate condition sub-references.
-  for (const cond of Object.values(conditions)) {
-    cond.andRefs.forEach((ref, idx) => {
-      if (!(ref in conditions)) {
-        diagnostics.push({
-          severity: "error",
-          code: "REFERENCE_NOT_FOUND",
-          ruleId: "condition.reference",
-          path: childPointer(childPointer(childPointer("/conditions", cond.id), "and"), idx),
-          message: `Referenced condition "${ref}" is not defined.`,
-        });
-      }
-    });
-    cond.orRefs.forEach((ref, idx) => {
-      if (!(ref in conditions)) {
-        diagnostics.push({
-          severity: "error",
-          code: "REFERENCE_NOT_FOUND",
-          ruleId: "condition.reference",
-          path: childPointer(childPointer(childPointer("/conditions", cond.id), "or"), idx),
-          message: `Referenced condition "${ref}" is not defined.`,
-        });
-      }
-    });
-  }
-
-  const states: Record<string, StateViewModel> = {};
-  const rawStates = isPlainRecord(parsed.states) ? parsed.states : undefined;
-  if (!rawStates) {
-    diagnostics.push({
-      severity: "error",
-      code: "MISSING_FIELD",
-      ruleId: "workflow.states",
-      path: "/states",
-      message: "Required object field /states is missing.",
-    });
-  } else {
-    for (const [stateId, rawState] of Object.entries(rawStates)) {
-      const statePath = childPointer("/states", stateId);
-      if (!isPlainRecord(rawState)) {
-        diagnostics.push({
-          severity: "error",
-          code: "FIELD_KIND",
-          ruleId: "workflow.states",
-          path: statePath,
-          message: "Named state must be an object.",
-        });
-        continue;
-      }
+  const states: Record<string, StateViewModel> = Object.create(null);
+  if (isPlainRecord(parsed.states)) {
+    for (const [stateId, rawState] of Object.entries(parsed.states)) {
+      if (!isPlainRecord(rawState)) continue;
       const actionId = asString(rawState.action);
       const defaultTransition = asString(rawState.default_transition);
       const actionFailTransition = asString(rawState.action_fail_transition);
       const transitions: ConditionTransitionViewModel[] = [];
 
       if (Array.isArray(rawState.transitions)) {
-        rawState.transitions.forEach((rawTr, idx) => {
-          const trPath = childPointer(childPointer(statePath, "transitions"), idx);
-          if (!isPlainRecord(rawTr)) {
-            diagnostics.push({
-              severity: "error",
-              code: "FIELD_KIND",
-              ruleId: "state.transition",
-              path: trPath,
-              message: "State transition entry must be an object.",
-            });
-            return;
-          }
+        rawState.transitions.forEach((rawTr) => {
+          if (!isPlainRecord(rawTr)) return;
           const conditionId = asString(rawTr.condition);
           const nextStateId = asString(rawTr.next);
-          if (!conditionId || !nextStateId) {
-            diagnostics.push({
-              severity: "error",
-              code: "MISSING_FIELD",
-              ruleId: "state.transition",
-              path: trPath,
-              message: "Transition requires string fields condition and next.",
-            });
-            return;
-          }
+          if (!conditionId || !nextStateId) return;
           transitions.push({ conditionId, nextStateId });
         });
       }
@@ -484,115 +314,9 @@ export function parseAxisJsonToViewModel(
   }
 
   const startStateId = asString(parsed.start_state) ?? "";
-  if (!startStateId) {
-    diagnostics.push({
-      severity: "error",
-      code: "MISSING_FIELD",
-      ruleId: "workflow.start_state",
-      path: "/start_state",
-      message: "Required string field /start_state is missing.",
-    });
-  } else if (rawStates && !(startStateId in states)) {
-    diagnostics.push({
-      severity: "error",
-      code: "REFERENCE_NOT_FOUND",
-      ruleId: "workflow.reference",
-      path: "/start_state",
-      message: `Start state "${startStateId}" is not defined in /states.`,
-    });
-  }
-
-  // Validate state references & reachability from start_state.
-  for (const st of Object.values(states)) {
-    const statePath = childPointer("/states", st.id);
-    if (st.actionId !== undefined && !(st.actionId in actions)) {
-      diagnostics.push({
-        severity: "error",
-        code: "REFERENCE_NOT_FOUND",
-        ruleId: "workflow.reference",
-        path: childPointer(statePath, "action"),
-        message: `Referenced action "${st.actionId}" is not defined in /actions.`,
-      });
-    }
-    st.transitions.forEach((tr, idx) => {
-      const trPath = childPointer(childPointer(statePath, "transitions"), idx);
-      if (!(tr.conditionId in conditions)) {
-        diagnostics.push({
-          severity: "error",
-          code: "REFERENCE_NOT_FOUND",
-          ruleId: "workflow.reference",
-          path: childPointer(trPath, "condition"),
-          message: `Referenced condition "${tr.conditionId}" is not defined in /conditions.`,
-        });
-      }
-      if (!(tr.nextStateId in states)) {
-        diagnostics.push({
-          severity: "error",
-          code: "REFERENCE_NOT_FOUND",
-          ruleId: "workflow.reference",
-          path: childPointer(trPath, "next"),
-          message: `Target state "${tr.nextStateId}" is not defined in /states.`,
-        });
-      }
-    });
-    if (st.defaultTransition !== undefined && !(st.defaultTransition in states)) {
-      diagnostics.push({
-        severity: "error",
-        code: "REFERENCE_NOT_FOUND",
-        ruleId: "workflow.reference",
-        path: childPointer(statePath, "default_transition"),
-        message: `Default transition target "${st.defaultTransition}" is not defined in /states.`,
-      });
-    }
-    if (st.actionFailTransition !== undefined && !(st.actionFailTransition in states)) {
-      diagnostics.push({
-        severity: "error",
-        code: "REFERENCE_NOT_FOUND",
-        ruleId: "workflow.reference",
-        path: childPointer(statePath, "action_fail_transition"),
-        message: `Action-fail transition target "${st.actionFailTransition}" is not defined in /states.`,
-      });
-    }
-  }
-
-  if (startStateId && startStateId in states) {
-    const reachable = new Set<string>();
-    const queue = [startStateId];
-    while (queue.length > 0) {
-      const currentId = queue.shift()!;
-      if (reachable.has(currentId)) continue;
-      reachable.add(currentId);
-      const st = states[currentId];
-      if (!st) continue;
-      const targets = [
-        ...st.transitions.map((t) => t.nextStateId),
-        ...(st.defaultTransition ? [st.defaultTransition] : []),
-        ...(st.actionFailTransition ? [st.actionFailTransition] : []),
-      ];
-      for (const nextId of targets) {
-        if (nextId in states && !reachable.has(nextId)) {
-          queue.push(nextId);
-        }
-      }
-    }
-    for (const stateId of Object.keys(states)) {
-      if (!reachable.has(stateId)) {
-        diagnostics.push({
-          severity: "warning",
-          code: "UNREACHABLE_STATE",
-          ruleId: "workflow.graph.reachability",
-          path: childPointer("/states", stateId),
-          message: `State "${stateId}" is unreachable from start_state "${startStateId}".`,
-        });
-      }
-    }
-  }
-
-  const mergedDiagnostics = externalDiagnostics ?? diagnostics;
-  const hasErrors = mergedDiagnostics.some((item) => item.severity === "error");
-
-  const workflow: WorkflowViewModel = {
+  return {
     id: workflowId,
+    validationProfile,
     name: asString(parsed.name) ?? fallbackName ?? workflowId,
     summary: asString(parsed.desc) ?? asString(parsed.comment) ?? "",
     videoLink: asString(parsed.video_link),
@@ -605,14 +329,8 @@ export function parseAxisJsonToViewModel(
     states,
     actions,
     conditions,
-    diagnostics: mergedDiagnostics,
+    diagnostics,
     rawJsonText,
     sourceJson: parsed,
-  };
-
-  return {
-    ok: !hasErrors,
-    workflow,
-    diagnostics: mergedDiagnostics,
   };
 }

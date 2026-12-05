@@ -17,6 +17,7 @@ export default [
       "build",
       "public",
       "src/components/remote/player/vendor/**",
+      "src/features/auto-fight/wasm/generated/baas_afw.mjs",
       "src-tauri/gen/**",
       "scripts/**",
       "**/target/**",

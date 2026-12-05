@@ -1,5 +1,5 @@
 import type { RuntimeEvent } from "@/features/auto-fight/graph/runtimeTypes";
-import { parseAxisJsonToViewModel, type WorkflowViewModel } from "@/features/auto-fight/model/workflow";
+import { projectAxisJson, type WorkflowViewModel } from "@/features/auto-fight/model/workflow";
 
 export const SAMPLE_WORKFLOW_ID = "sample-raid-hovercraft-insane";
 
@@ -127,11 +127,11 @@ const SAMPLE_WORKFLOW_OBJECT = {
 export const SAMPLE_WORKFLOW_JSON = JSON.stringify(SAMPLE_WORKFLOW_OBJECT, null, 2);
 
 export const SAMPLE_WORKFLOW: WorkflowViewModel = (() => {
-  const outcome = parseAxisJsonToViewModel(SAMPLE_WORKFLOW_JSON, SAMPLE_WORKFLOW_ID);
-  if (!outcome.workflow) {
+  const workflow = projectAxisJson(SAMPLE_WORKFLOW_JSON, SAMPLE_WORKFLOW_ID, SAMPLE_WORKFLOW_ID);
+  if (!workflow) {
     throw new Error("Built-in sample workflow failed validation");
   }
-  return outcome.workflow;
+  return workflow;
 })();
 
 export interface SampleSimulationScenario {

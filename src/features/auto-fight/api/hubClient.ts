@@ -3,7 +3,6 @@ import {
   saveLocalWorkflow,
   type LocalWorkflowApiOptions,
 } from "@/features/auto-fight/api/localWorkflows";
-import { parseAxisJsonToViewModel } from "@/features/auto-fight/model/workflow";
 import { parseWorkflow as wasmParseWorkflow } from "@/features/auto-fight/wasm/wasmClient";
 import type {
   WasmCheckDiagnostic,
@@ -383,27 +382,20 @@ export async function downloadAndImportHubVersion(
       localResourceIdentity !== remoteResourceIdentity
   );
 
-  // Run authoritative WASM pre-check when loaded; fall back cleanly to structural JSON check.
-  let wasmPrecheckSkipped = false;
   const wasmCheck = await wasmParseWorkflow({
     rawJson: rawJsonText,
     server: resolvedServer,
     language: resolvedLanguage,
   });
 
-  if (wasmCheck.status === "ok") {
-    if (wasmCheck.data.has_errors) {
-      throw new HubLocalPrecheckFailedError(
-        `WASM pre-check rejected Hub version "${input.versionId}"`,
-        wasmCheck.data.diagnostics
-      );
-    }
-  } else {
-    wasmPrecheckSkipped = true;
-    const structural = parseAxisJsonToViewModel(rawJsonText, input.targetSlug, input.name);
-    if (!structural.workflow) {
-      throw new Error(`Downloaded Hub axis "${input.versionId}" is not a valid workflow JSON`);
-    }
+  if (wasmCheck.status !== "ok") {
+    throw new Error(`Workflow validation failed (${wasmCheck.code}): ${wasmCheck.message}`);
+  }
+  if (wasmCheck.data.has_errors) {
+    throw new HubLocalPrecheckFailedError(
+      `WASM pre-check rejected Hub version "${input.versionId}"`,
+      wasmCheck.data.diagnostics
+    );
   }
 
   const saved = await saveLocalWorkflow(
@@ -430,7 +422,7 @@ export async function downloadAndImportHubVersion(
     remoteResourceIdentity,
     localResourceIdentity,
     resourceIdentityMismatch,
-    wasmPrecheckSkipped,
+    wasmPrecheckSkipped: false,
   };
 }
 

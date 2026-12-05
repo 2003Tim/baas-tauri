@@ -1,3 +1,4 @@
+import { loadValidationModule } from "./validationModule";
 import { afterEach, describe, expect, it } from "vitest";
 
 import {
@@ -92,6 +93,13 @@ describe("GO_BAAS Hub client (OpenAPI v1)", () => {
       )
     ).rejects.toBeInstanceOf(HubIntegrityMismatchError);
     expect(localPutCount).toBe(0);
+
+    await expect(downloadAndImportHubVersion(
+      { versionId: "ver-clean-01", targetSlug: "valid", name: "Valid", expectedSha256: validSha },
+      { fetcher: async () => new Response(losslessAxis) }
+    )).rejects.toThrow("WASM_UNAVAILABLE");
+    expect(localPutCount).toBe(0);
+    await loadValidationModule();
 
     // 2. Authentic payload passes SHA-256 check, detects resource_identity mismatch non-blockingly, and saves verbatim.
     const imported = await downloadAndImportHubVersion(

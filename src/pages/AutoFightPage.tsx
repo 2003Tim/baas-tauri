@@ -42,11 +42,10 @@ import {
   INITIAL_RUNTIME_STATE,
   listLocalWorkflows,
   openDetailTab,
-  parseAxisJsonToViewModel,
+  validateAxisDocument,
   pinDetailTab,
   runtimeObservationReducer,
   SAMPLE_SIMULATION_SCENARIOS,
-  SAMPLE_WORKFLOW,
   SAMPLE_WORKFLOW_ID,
   SAMPLE_WORKFLOW_JSON,
   StateGraph,
@@ -56,7 +55,7 @@ import {
   type ObservedRuntimeEvent,
   type SampleSimulationScenario,
   type StateGraphHandle,
-  type WorkflowDiagnostic,
+  type WorkflowParseOutcome,
 } from "@/features/auto-fight";
 import "@/features/auto-fight/styles/graph.css";
 import { useAppTranslation } from "@/shared/useAppTranslation";
@@ -72,6 +71,8 @@ import {
   AUTOFIGHT_OPEN_EVENT,
   useAutoFightWorkbenchStore,
 } from "@/store/useAutoFightWorkbenchStore";
+import { serverMap } from "@/shared/GlobalUtilities";
+import { useWebSocketStore } from "@/store/WebsocketStore";
 import type { ProfileProps } from "@/types/app";
 
 type ActiveSelection =
@@ -153,7 +154,7 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
     undoStack,
   });
 
-  const [selection, setSelection] = useState<ActiveSelection>({
+  const [selection, setActiveSelection] = useState<ActiveSelection>({
     source: "sample",
     id: SAMPLE_WORKFLOW_ID,
   });
@@ -161,7 +162,14 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
   const [localOffline, setLocalOffline] = useState(false);
   const [loadingList, setLoadingList] = useState(false);
   const [loadingDoc, setLoadingDoc] = useState(false);
+  const selectionRevision = useRef(0);
+  const setSelection = useCallback((next: ActiveSelection) => {
+    setLoadingDoc(false);
+    setActiveSelection(next);
+    return ++selectionRevision.current;
+  }, []);
   const [loadedLocalDoc, setLoadedLocalDoc] = useState<{
+    meta?: Readonly<Record<string, unknown>>;
     slug: string;
     name: string;
     rawJsonText: string;
@@ -222,12 +230,14 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
 
   const selectLocalWorkflow = useCallback(
     async (slug: string) => {
-      setSelection({ source: "local", id: slug });
+      const revision = setSelection({ source: "local", id: slug });
       setLoadingDoc(true);
       try {
         const doc = await getLocalWorkflow(slug);
+        if (revision !== selectionRevision.current) return;
         setLoadedLocalDoc({
           slug: doc.slug,
+          meta: doc.meta,
           name: doc.name,
           rawJsonText: doc.rawJsonText,
           sha256: doc.sha256,
@@ -245,7 +255,7 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
           description: error instanceof Error ? error.message : String(error),
         });
       } finally {
-        setLoadingDoc(false);
+        if (revision === selectionRevision.current) setLoadingDoc(false);
       }
     },
     [openAuthoringDocument, t]
@@ -255,9 +265,11 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
   useEffect(() => {
     if (writerLease !== "mcp" || selection.source !== "local") return;
     const targetSlug = selection.id;
+    const revision = selectionRevision.current;
     const interval = setInterval(() => {
       void getLocalWorkflow(targetSlug)
         .then((doc) => {
+          if (revision !== selectionRevision.current) return;
           const status = onExternalDiskSnapshot({
             rawJsonText: doc.rawJsonText,
             sha256: doc.sha256,
@@ -265,6 +277,7 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
           if (status === "reloaded") {
             setLoadedLocalDoc({
               slug: doc.slug,
+              meta: doc.meta,
               name: doc.name,
               rawJsonText: doc.rawJsonText,
               sha256: doc.sha256,
@@ -308,71 +321,53 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
     return () => window.removeEventListener(AUTOFIGHT_OPEN_EVENT, handleRequested);
   }, [consumeRequestedWorkflow, openAuthoringDocument, selectLocalWorkflow]);
 
-  const effectiveRawJson = useMemo(() => {
-    if (authoringSlug === selection.id && authoringRawJson) {
-      return authoringRawJson;
-    }
-    if (selection.source === "sample") {
-      return SAMPLE_WORKFLOW_JSON;
-    }
-    if (selection.source === "uploaded") {
-      return (
-        uploadedWorkflows.find((item) => item.id === selection.id)?.rawJsonText ?? ""
-      );
-    }
-    if (loadedLocalDoc && loadedLocalDoc.slug === selection.id) {
-      return loadedLocalDoc.rawJsonText;
-    }
-    return SAMPLE_WORKFLOW_JSON;
-  }, [authoringRawJson, authoringSlug, loadedLocalDoc, selection, uploadedWorkflows]);
+  const profileServer = useWebSocketStore((state) => {
+    const configured = state.configStore[effectiveProfileId]?.server;
+    return (configured && serverMap[configured]) || "CN";
+  });
+  const uploaded = selection.source === "uploaded"
+    ? uploadedWorkflows.find((item) => item.id === selection.id)
+    : undefined;
+  const local = selection.source === "local" && selection.id === loadedLocalDoc?.slug
+    ? loadedLocalDoc : undefined;
+  const localSummary = local && localList.find((item) => item.slug === local.slug);
+  const server = typeof local?.meta?.server === "string"
+    ? local.meta.server
+    : localSummary?.server ?? profileServer;
+  const defaultLanguage = server === "JP" ? "ja-jp" : server === "Global" ? "en-us" : "zh-cn";
+  const language = typeof local?.meta?.language === "string"
+    ? local.meta.language
+    : localSummary?.language ?? defaultLanguage;
+  const rawJson = authoringSlug === selection.id && authoringSourceKind === selection.source
+    ? authoringRawJson
+    : uploaded?.rawJsonText ?? local?.rawJsonText ?? (selection.source === "sample" ? SAMPLE_WORKFLOW_JSON : null);
+  const name = uploaded?.filename ?? local?.name ?? selection.id;
+  const axisInput = useMemo(
+    () => rawJson === null ? null : { rawJson, id: selection.id, name, server, language },
+    [rawJson, selection.id, name, server, language]
+  );
+  const [checked, setChecked] = useState<{
+    input: NonNullable<typeof axisInput>;
+    outcome: WorkflowParseOutcome;
+  } | null>(null);
 
-  const parseOutcome = useMemo(() => {
-    if (
-      selection.source === "sample" &&
-      (authoringSlug !== SAMPLE_WORKFLOW_ID || authoringRawJson === SAMPLE_WORKFLOW_JSON)
-    ) {
-      return {
-        ok: true,
-        workflow: SAMPLE_WORKFLOW,
-        diagnostics: SAMPLE_WORKFLOW.diagnostics,
-      };
-    }
-    if (selection.source === "uploaded") {
-      const found = uploadedWorkflows.find((item) => item.id === selection.id);
-      if (!found) {
-        return {
-          ok: false,
-          workflow: SAMPLE_WORKFLOW,
-          diagnostics: [] as readonly WorkflowDiagnostic[],
-        };
-      }
-      return parseAxisJsonToViewModel(effectiveRawJson, found.id, found.filename);
-    }
-    if (selection.source === "local") {
-      const fallbackName =
-        loadedLocalDoc && loadedLocalDoc.slug === selection.id
-          ? loadedLocalDoc.name
-          : selection.id;
-      return parseAxisJsonToViewModel(effectiveRawJson, selection.id, fallbackName);
-    }
-    return parseAxisJsonToViewModel(
-      effectiveRawJson,
-      SAMPLE_WORKFLOW_ID,
-      SAMPLE_WORKFLOW.name
-    );
-  }, [
-    authoringRawJson,
-    authoringSlug,
-    effectiveRawJson,
-    loadedLocalDoc,
-    selection,
-    uploadedWorkflows,
-  ]);
+  useEffect(() => {
+    if (!axisInput) return;
+    let current = true;
+    void validateAxisDocument(axisInput).then((outcome) => {
+      if (!current) return;
+      setChecked({ input: axisInput, outcome });
+      if (!outcome.ok) setCenterTab((tab) => tab === "graph" ? "diagnostics" : tab);
+    });
+    return () => {
+      current = false;
+    };
+  }, [axisInput]);
 
-  const activeWorkflow = parseOutcome.workflow;
-  const diagnostics = parseOutcome.diagnostics;
+  const parseOutcome = checked && checked.input === axisInput ? checked.outcome : null;
+  const activeWorkflow = parseOutcome?.workflow ?? null;
+  const diagnostics = parseOutcome?.diagnostics ?? [];
   const errorCount = diagnostics.filter((d) => d.severity === "error").length;
-  const warningCount = diagnostics.length - errorCount;
 
   // Live Contract A observation from backend WebsocketStore.
   const exactLiveObs = useAutoFightRuntimeStore(
@@ -471,17 +466,20 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
   const handleImportFile = useCallback(
     async (file: File | undefined) => {
       if (!file) return;
+      setLoadingDoc(false);
+      const revision = ++selectionRevision.current;
       try {
         const rawJsonText = await file.text();
         const sha256 = await computeTextSha256Hex(rawJsonText);
+        if (revision !== selectionRevision.current) return;
         const slug = file.name.replace(/\.json$/i, "") || "imported-workflow";
-        const check = parseAxisJsonToViewModel(rawJsonText, slug, file.name);
         upsertUploadedWorkflow({
           id: slug,
           filename: file.name,
           rawJsonText,
           sha256,
         });
+        setCenterTab("graph");
         setSelection({ source: "uploaded", id: slug });
         await openAuthoringDocument({
           slug,
@@ -491,13 +489,6 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
           sha256,
         });
         setTabsState(createDetailTabsState());
-        if (!check.workflow) {
-          setCenterTab("diagnostics");
-          toast.error(t("autofight.importInvalidJson"));
-        } else {
-          setCenterTab("graph");
-          toast.success(t("autofight.importSuccess", { name: check.workflow.name }));
-        }
       } catch (error) {
         toast.error(t("autofight.loadFailed"), {
           description: error instanceof Error ? error.message : String(error),
@@ -669,7 +660,7 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
                 <AlertCircle className="size-3.5 text-destructive" aria-hidden="true" />
               ) : null}
               <span>
-                {t("autofight.tabDiagnostics")} ({errorCount + warningCount})
+                {t("autofight.tabDiagnostics")} ({parseOutcome ? diagnostics.length : "…"})
               </span>
             </button>
             <button
@@ -1171,7 +1162,7 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
             <HubPanel
               activeWorkflowName={activeWorkflow?.name ?? selection.id}
               activeWorkflowSlug={selection.id}
-              activeRawJson={effectiveRawJson}
+              activeRawJson={rawJson ?? ""}
               localContractInfo={contractInfo}
               onImportedLocalWorkflow={async (slug) => {
                 await refreshLocalList();
@@ -1179,10 +1170,12 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
                 setCenterTab("graph");
               }}
             />
-          ) : loadingDoc ? (
+          ) : loadingDoc || (axisInput && !parseOutcome) ? (
             <div className="flex flex-1 items-center justify-center p-8 text-xs text-muted-foreground">
               {t("autofight.loadingWorkflow")}
             </div>
+          ) : !axisInput ? (
+            <div role="status" className="p-4 text-sm">{t("autofight.loadFailed")}</div>
           ) : centerTab === "diagnostics" || !activeWorkflow ? (
             <DiagnosticsPanel
               diagnostics={diagnostics}

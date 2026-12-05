@@ -1,3 +1,4 @@
+import { projectAxisJson, type WorkflowDiagnostic, type WorkflowParseOutcome } from "../model/workflow";
 import AutoFightWasmWorker from "./autoFightWasm.worker?worker";
 import {
   invokeContractCAbi,
@@ -361,11 +362,11 @@ export async function parseWorkflow(input: {
   });
   if (res.status !== "ok") return res;
   const obj = unwrapEnvelope(res.data);
+  if (typeof obj.has_errors !== "boolean" || !Array.isArray(obj.errors) || !Array.isArray(obj.warnings)) {
+    return { status: "error", code: "WASM_INVALID_REPORT", message: "Incomplete workflow validation report" };
+  }
   const diagnostics = parseCombinedDiagnostics(obj);
-  const hasErrors =
-    typeof obj.has_errors === "boolean"
-      ? obj.has_errors
-      : diagnostics.some((d) => d.severity.toLowerCase() === "error");
+  const hasErrors = obj.has_errors;
   const rawSummary = isPlainRecord(obj.extracted_summary) ? obj.extracted_summary : undefined;
   return {
     status: "ok",
@@ -400,6 +401,35 @@ export async function parseWorkflow(input: {
         : undefined,
     },
   };
+}
+
+export async function validateAxisDocument(input: {
+  readonly id: string;
+  readonly name: string;
+  readonly rawJson: string;
+  readonly server: string;
+  readonly language: string;
+}): Promise<WorkflowParseOutcome> {
+  const result = await parseWorkflow(input);
+  if (result.status !== "ok") {
+    return {
+      ok: false,
+      workflow: null,
+      diagnostics: [{ severity: "error", code: result.code, message: result.message, path: "", ruleId: "" }],
+    };
+  }
+  const diagnostics = result.data.diagnostics.map((item): WorkflowDiagnostic => ({
+    severity: item.severity === "warning" ? "warning" : "error",
+    code: item.code,
+    message: item.message,
+    path: item.path,
+    ruleId: item.rule_id ?? "",
+    relatedPaths: item.related_paths,
+  }));
+  const workflow = projectAxisJson(input.rawJson, input.id, input.name, diagnostics, {
+    server: input.server, language: input.language,
+  });
+  return { ok: !result.data.has_errors && workflow !== null, workflow, diagnostics };
 }
 
 export async function getContextualSchema(input: {

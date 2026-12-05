@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { loadValidationModule } from "./validationModule";
+import { afterEach, describe, expect, it } from "vitest";
 
 import {
   applyRuntimeOverlay,
@@ -7,7 +8,8 @@ import {
   createFlowElements,
   INITIAL_RUNTIME_STATE,
   layoutGraph,
-  parseAxisJsonToViewModel,
+  validateAxisDocument,
+  configureWasmClientForTesting,
   projectWorkflowToGraph,
   SAMPLE_WORKFLOW,
   SAMPLE_WORKFLOW_JSON,
@@ -95,8 +97,12 @@ describe("graphProjection and layoutGraph", () => {
     );
   });
 
-  it("parses real BAAS_Cpp root-level axis JSON losslessly and reports broken references", () => {
-    const valid = parseAxisJsonToViewModel(SAMPLE_WORKFLOW_JSON, "hovercraft");
+  afterEach(() => configureWasmClientForTesting(null));
+
+  it("validates real axes and reports native diagnostics without rewriting the document", async () => {
+    await loadValidationModule();
+    const input = { id: "hovercraft", name: "Hovercraft", server: "CN", language: "zh-cn" };
+    const valid = await validateAxisDocument({ ...input, rawJson: SAMPLE_WORKFLOW_JSON });
     expect(valid.ok).toBe(true);
     expect(valid.workflow?.rawJsonText).toBe(SAMPLE_WORKFLOW_JSON);
     expect(valid.workflow?.formation?.front).toEqual(["Kayoko", "Koharu", "Mika", "Eimi"]);
@@ -116,10 +122,25 @@ describe("graphProjection and layoutGraph", () => {
       actions: {},
       conditions: {},
     });
-    const broken = parseAxisJsonToViewModel(brokenJson, "broken");
+    const broken = await validateAxisDocument({ ...input, rawJson: brokenJson });
     expect(broken.ok).toBe(false);
     expect(broken.diagnostics.map((d) => d.code)).toEqual(
-      expect.arrayContaining(["REFERENCE_NOT_FOUND", "UNREACHABLE_STATE"])
+      ["REFERENCE_NOT_FOUND", "REFERENCE_NOT_FOUND", "REFERENCE_NOT_FOUND"]
     );
+    const axis = JSON.parse(SAMPLE_WORKFLOW_JSON);
+    axis.states.orphan = {};
+    const warning = await validateAxisDocument({ ...input, rawJson: JSON.stringify(axis) });
+    expect(warning.ok).toBe(true);
+    expect(warning.diagnostics).toContainEqual(expect.objectContaining({
+      code: "STATE_UNREACHABLE", path: "/states/orphan", severity: "warning",
+    }));
+    axis.actions.init_battle[0].t = "unknown_test_action";
+    const invalid = await validateAxisDocument({ ...input, rawJson: JSON.stringify(axis) });
+    expect(invalid.diagnostics).toContainEqual(expect.objectContaining({
+      code: "TYPE_NOT_DEFINED", path: "/actions/init_battle/0/t", severity: "error",
+    }));
+    const malformed = await validateAxisDocument({ ...input, rawJson: "{" });
+    expect(malformed.workflow).toBeNull();
+    expect(malformed.diagnostics[0].code).toBe("JSON_PARSE_ERROR");
   });
 });
