@@ -6,6 +6,27 @@
 - 开始任务前检查 `git status`、`git branch -vv` 和相关分支配置，保留已有提交与未提交修改。默认延续任务在 fork 中的开发分支；新任务从 fork 已确认的开发基线创建功能分支，**不得默认从 `upstream/dev` 起步，也不得把 fork 的开发历史重置到上游 `dev`**。
 - 开发起点、跟踪分支、推送目标和 PR base 是四个独立选择。上游 `dev` 可作为按需同步来源及向上游贡献时的 PR base，但不因此成为日常开发基线或功能分支的跟踪目标。
 
+## 项目统一口径与后端服务规范
+
+- **统一称呼口径**（沟通改动前先明确目标归属）：
+  - **BAAS Python 后端**：`../blue_archive_auto_script`（Python 自动化核心 + 无头 `service/` 四通道服务 + 本地轴库管理）。
+  - **cpp自动战斗**：`../BAAS_Cpp`（自动战斗 C++ 后端：轴解析/校验、WASM/`--mcp` 与单一 `BAAS_APP` 执行器，不再构建 `BAAS_ocr_server`）。
+  - **BAAS Raid**：本仓 `pur1fy_dev` 开发线的自动战斗前端工作区（`WorkspaceSwitcher` + `src/features/auto-fight/`，涵盖轴浏览、运行、修改与未来轴分发仓库界面）。
+  - **GO BAAS**：`../GO_BAAS`（轴分发服务端，负责账号、发布/版本、轴市场 API，后续通过 CGO 静态链接 C++ 校验核心实现零 IPC 单二进制）。
+  - **tauri 更新器（BAAS 安装器）**：本仓 `crates/baas-updater/`、`baasx/` 及安装更新流程，负责 Python 后端与 `cpp自动战斗`（独立装入 `environment/baas_cpp`）的安装与更新；历史 `BAAS_ocr_server` 保留在 `core/ocr/baas_ocr_client/bin` 不动，两者彻底解耦。
+- **后端服务与权威参考文档（必读）**：新增或修改前后端通信、认证、传输适配、原生命令或自动战斗接口前，**必须先阅读本仓 `docs/content/docs/zh/reference/`**（英文镜像在 `en/reference/`，在线 `https://baas.wiki/docs/zh/reference/`）：
+  - `backend-service.mdx`（**必读**：控制认证、业务通道恢复、`Provider`/`Sync`/`Trigger`/`Remote` 四通道、本机 Pipe/SHM 与 HTTP 边界）
+  - `backend-development.mdx` / `cli-service.mdx`（Python 后端结构与服务启动）
+  - `client-architecture.mdx` / `client-api.mdx`（客户端传输选择、恢复机制与原生宿主 API）
+  - `auto-fight-dev.mdx` / `cpp-architecture.mdx` / `updater-internals.mdx`
+- **四通道通信硬红线**：除 `backend-service.mdx` 规定的辅助接口（`/health`、`/auth/*`、本机诊断）外，前端业务调用（包括 `BAAS Raid` 本地轴库增删改查、任务触发与事件订阅）必须走统一业务通道（经 `WebsocketStore.trigger` / `provider` / `sync` / `remote` 复用 WS 加密流、本机 Pipe 与共享内存），**不得另行耦合旁路 REST 业务接口**；修改任一端协议时须同步核对另一端与 Android `bootstrap.py` overlay。
+
+## 自动战斗前端开发归属
+
+- `baas-auto-fight-webui` 的后续功能统一在本仓 `pur1fy_dev` 开发线推进，工作台代码位于 `src/features/auto-fight/`（**BAAS Raid**）。独立 WebUI 仓保留已有实现供迁移参考，不再作为后续功能的默认开发目标；迁移范围以实际代码为准，不把开发归属调整写成全部功能已迁移。
+- `BAAS_Cpp`（**cpp自动战斗**）仍是轴解析、校验、WASM/`--mcp` 与运行时语义的唯一权威；`GO_BAAS` 仍负责产品 API、账号、持久化、工作流生命周期与分发。前端消费版本化 API 和精确锁定的 C++ 契约，不另建语义校验器。
+- 新开发遵循本仓技术栈、组件与主题约定，不直接套用旧 WebUI 的 Next.js / Primer 专属规则。相关文档在 `docs/content/docs/{zh,en}/reference/auto-fight-dev.mdx` 同步维护。
+
 ## 创建分支与 worktree
 
 - 创建分支或 worktree 时显式使用 `--no-track`，防止 Git 自动跟踪作为起点的远端分支。分支名默认使用 `codex/<task>`，用户指定名称时遵循用户要求。
