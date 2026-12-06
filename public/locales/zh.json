@@ -10,7 +10,6 @@
     "maximize": "最大化",
     "minimize": "最小化",
     "modeBaasDescription": "自动处理日常任务。",
-    "modeInDevelopment": "处于开发中，敬请期待",
     "modeRaidDescription": "协助总力战战斗",
     "restore": "还原",
     "windowControls": "窗口控制"
@@ -1050,9 +1049,7 @@
     "hubTogglePublish": "发布轴",
     "hubVerifiedBadge": "SHA-256 与 BAAS_Cpp 双重校验",
     "hubVersionLabel": "版本号",
-    "importInvalidJson": "导入的 JSON 存在语法或根结构错误",
     "importJson": "导入 JSON",
-    "importSuccess": "已加载轴文件 {{name}}",
     "inspectAction": "查看动作 {{name}}",
     "inspectCondition": "查看条件 {{name}}",
     "inspectEdge": "查看转移连线 {{name}}",

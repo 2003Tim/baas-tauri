@@ -271,15 +271,15 @@ describe("Contract C WASM client and single-writer authoring store", () => {
       "burst_cycle"
     );
 
-    // 5. Save conflict (409) populates conflictState and supports diff comparison.
+    // 5. Save conflict (REVISION_CONFLICT) populates conflictState and supports diff comparison.
     const conflictSave = await useAutoFightAuthoringStore.getState().saveToDisk({
       apiOptions: {
-        baseUrl: "http://127.0.0.1:8190",
-        fetcher: async () =>
-          new Response(
-            JSON.stringify({ detail: { current_revision: "external-mcp-sha" } }),
-            { status: 409 }
-          ),
+        invoker: async () => ({
+          status: "error",
+          code: "REVISION_CONFLICT",
+          error: "Workflow file on disk does not match expected_revision",
+          data: { current_revision: "external-mcp-sha", current_sha256: "external-mcp-sha" },
+        }),
       },
     });
     expect(conflictSave.ok).toBe(false);
@@ -291,12 +291,14 @@ describe("Contract C WASM client and single-writer authoring store", () => {
     );
 
     await useAutoFightAuthoringStore.getState().compareConflictWithDisk({
-      baseUrl: "http://127.0.0.1:8190",
-      fetcher: async () =>
-        new Response(SAMPLE_WORKFLOW_JSON, {
-          status: 200,
-          headers: { "X-BAAS-SHA256": "external-mcp-sha" },
-        }),
+      invoker: async () => ({
+        status: "ok",
+        data: {
+          slug: "hovercraft_insane",
+          raw_json: SAMPLE_WORKFLOW_JSON,
+          sha256: "external-mcp-sha",
+        },
+      }),
     });
     expect(useAutoFightAuthoringStore.getState().conflictState?.diff).toHaveLength(1);
 

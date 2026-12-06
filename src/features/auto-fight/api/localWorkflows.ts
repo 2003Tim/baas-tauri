@@ -1,5 +1,3 @@
-import { resolveHttpBase } from "@/store/WebsocketStore";
-
 export interface LocalWorkflowSummary {
   readonly slug: string;
   readonly name: string;
@@ -44,8 +42,37 @@ export interface SaveLocalWorkflowInput {
   readonly meta?: Readonly<Record<string, unknown>>;
 }
 
+export interface LocalWorkflowCommandResponse {
+  readonly status?: string;
+  readonly code?: string;
+  readonly error?: string;
+  readonly data?: unknown;
+}
+
+export type LocalWorkflowCommandInvoker = (
+  command: string,
+  payload: Record<string, unknown>,
+  options?: {
+    readonly signal?: AbortSignal;
+    readonly timeoutMs?: number;
+  }
+) => Promise<LocalWorkflowCommandResponse>;
+
+export class LocalWorkflowCommandError extends Error {
+  public readonly code: string;
+  public readonly data?: unknown;
+
+  constructor(code: string, message: string, data?: unknown) {
+    super(message);
+    this.name = "LocalWorkflowCommandError";
+    this.code = code;
+    this.data = data;
+  }
+}
+
 export class LocalWorkflowRevisionConflictError extends Error {
   public readonly status = 409;
+  public readonly code = "REVISION_CONFLICT";
   public readonly currentSha256?: string;
 
   constructor(message: string, currentSha256?: string) {
@@ -56,18 +83,15 @@ export class LocalWorkflowRevisionConflictError extends Error {
 }
 
 export interface LocalWorkflowApiOptions {
-  readonly baseUrl?: string;
-  readonly fetcher?: typeof fetch;
+  readonly invoker?: LocalWorkflowCommandInvoker;
   readonly signal?: AbortSignal;
+  readonly timeoutMs?: number;
 }
+
+const DEFAULT_TRIGGER_TIMEOUT_MS = 30_000;
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function normalizeBaseUrl(explicitBase?: string): string {
-  const raw = explicitBase ?? resolveHttpBase();
-  return raw.replace(/\/+$/, "");
 }
 
 const SHA256_K = new Uint32Array([
@@ -85,7 +109,7 @@ function pureSha256Hex(bytes: Uint8Array): string {
   const len = bytes.byteLength;
   const bitLenHi = Math.floor((len * 8) / 0x100000000);
   const bitLenLo = (len * 8) >>> 0;
-  const paddedLen = (((len + 9 + 63) >> 6) << 6);
+  const paddedLen = ((len + 9 + 63) >> 6) << 6;
   const padded = new Uint8Array(paddedLen);
   padded.set(bytes);
   padded[len] = 0x80;
@@ -180,10 +204,20 @@ export async function computeTextSha256Hex(text: string): Promise<string> {
   return computeBytesSha256Hex(new TextEncoder().encode(text));
 }
 
+function isUnsupportedCommandMessage(code: string, message: string): boolean {
+  return /unknown.?command|not.?supported|unsupported.?command|unrecognized.?command/i.test(
+    `${code} ${message}`
+  );
+}
+
 function extractConflictRevision(body: unknown): string | undefined {
   if (!isPlainRecord(body)) return undefined;
   if (typeof body.current_revision === "string") return body.current_revision;
   if (typeof body.current_sha256 === "string") return body.current_sha256;
+  if (isPlainRecord(body.data)) {
+    if (typeof body.data.current_revision === "string") return body.data.current_revision;
+    if (typeof body.data.current_sha256 === "string") return body.data.current_sha256;
+  }
   if (isPlainRecord(body.detail)) {
     if (typeof body.detail.current_revision === "string") return body.detail.current_revision;
     if (typeof body.detail.current_sha256 === "string") return body.detail.current_sha256;
@@ -267,29 +301,171 @@ function parseSummaryEntry(entry: unknown): LocalWorkflowSummary | null {
   };
 }
 
+/**
+ * Invokes a backend workflow command on the authenticated BAAS `trigger` channel
+ * (sharing WebSocket encrypted sessions, local Named Pipe, and Shared Memory).
+ */
+export async function invokeTriggerWorkflowCommand(
+  command: string,
+  payload: Record<string, unknown>,
+  options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number }
+): Promise<LocalWorkflowCommandResponse> {
+  if (options?.signal?.aborted) {
+    throw new LocalWorkflowCommandError("ABORTED", `Workflow command "${command}" was aborted`);
+  }
+
+  const { useWebSocketStore } = await import("@/store/WebsocketStore");
+  const getState = useWebSocketStore.getState;
+  const state = getState();
+  const connection = state.connections.trigger;
+  const transportMode = state.transportMode;
+  const sessionId = state._session?.sessionId;
+  const authenticated =
+    state._auth_phase === "authenticated" &&
+    connection?.readyState === 1 &&
+    (transportMode === "pipe" ||
+      transportMode === "shm" ||
+      (transportMode === "websocket" && Boolean(sessionId)));
+
+  if (!authenticated || !connection) {
+    throw new LocalWorkflowCommandError(
+      "CONNECTION_UNAVAILABLE",
+      "Authenticated trigger channel is unavailable"
+    );
+  }
+
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TRIGGER_TIMEOUT_MS;
+
+  return new Promise<LocalWorkflowCommandResponse>((resolve, reject) => {
+    let timestamp: number | undefined;
+    let registered: ReturnType<typeof getState>["pendingCallbacks"][number] | undefined;
+    let settled = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener("abort", onAbort);
+      if (
+        timestamp !== undefined &&
+        registered &&
+        getState().pendingCallbacks[timestamp] === registered
+      ) {
+        delete getState().pendingCallbacks[timestamp];
+      }
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new LocalWorkflowCommandError("ABORTED", `Workflow command "${command}" was aborted`));
+    };
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new LocalWorkflowCommandError("TIMEOUT", `Workflow command "${command}" timed out`));
+    }, timeoutMs);
+
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
+
+    const callback = (response: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const current = getState();
+      if (
+        current.transportMode !== transportMode ||
+        current.connections.trigger !== connection ||
+        (transportMode === "websocket" && current._session?.sessionId !== sessionId)
+      ) {
+        reject(
+          new LocalWorkflowCommandError("SESSION_CHANGED", "Authentication session changed")
+        );
+        return;
+      }
+      resolve(isPlainRecord(response) ? (response as LocalWorkflowCommandResponse) : {});
+    };
+
+    try {
+      timestamp = state.trigger(
+        {
+          timestamp: Date.now(),
+          command,
+          payload,
+        },
+        callback
+      );
+      registered = getState().pendingCallbacks[timestamp];
+      if (settled) cleanup();
+    } catch (error) {
+      settled = true;
+      cleanup();
+      reject(
+        error instanceof LocalWorkflowCommandError
+          ? error
+          : new LocalWorkflowCommandError(
+              "SEND_FAILED",
+              error instanceof Error ? error.message : String(error)
+            )
+      );
+    }
+  });
+}
+
+async function runWorkflowCommand(
+  command: string,
+  payload: Record<string, unknown>,
+  options: LocalWorkflowApiOptions = {}
+): Promise<LocalWorkflowCommandResponse> {
+  const invoker = options.invoker ?? invokeTriggerWorkflowCommand;
+  return invoker(command, payload, {
+    signal: options.signal,
+    timeoutMs: options.timeoutMs,
+  });
+}
+
+function throwForCommandFailure(
+  command: string,
+  response: LocalWorkflowCommandResponse,
+  conflictMessage?: string
+): never {
+  const code = typeof response.code === "string" && response.code ? response.code : "REQUEST_FAILED";
+  const message =
+    typeof response.error === "string" && response.error
+      ? response.error
+      : `Workflow command "${command}" failed`;
+  if (code === "REVISION_CONFLICT") {
+    throw new LocalWorkflowRevisionConflictError(
+      conflictMessage ?? message,
+      extractConflictRevision(response)
+    );
+  }
+  if (isUnsupportedCommandMessage(code, message)) {
+    throw new LocalWorkflowCommandError("UNSUPPORTED_COMMAND", message, response.data);
+  }
+  throw new LocalWorkflowCommandError(code, message, response.data);
+}
+
 export async function listLocalWorkflows(
   options: LocalWorkflowApiOptions = {}
 ): Promise<LocalWorkflowListResult> {
-  const fetcher = options.fetcher ?? fetch;
-  const baseUrl = normalizeBaseUrl(options.baseUrl);
   try {
-    const response = await fetcher(`${baseUrl}/api/v1/workflows/local`, {
-      method: "GET",
-      credentials: "include",
-      headers: { Accept: "application/json" },
-      signal: options.signal,
-    });
-    if (response.status === 404 || response.status === 501) {
-      return { items: [], offline: true };
-    }
-    if (!response.ok) {
+    const response = await runWorkflowCommand("list_local_workflows", {}, options);
+    if (response.status !== "ok") {
+      const code = typeof response.code === "string" ? response.code : "";
+      const message = typeof response.error === "string" ? response.error : "Failed to list local workflows";
+      if (isUnsupportedCommandMessage(code, message)) {
+        return { items: [], offline: true };
+      }
       return {
         items: [],
         offline: true,
-        errorMessage: `HTTP ${response.status}`,
+        errorMessage: message,
       };
     }
-    const payload: unknown = await response.json();
+
+    const payload = response.data;
     const rawList = Array.isArray(payload)
       ? payload
       : isPlainRecord(payload) && Array.isArray(payload.workflows)
@@ -302,6 +478,12 @@ export async function listLocalWorkflows(
       .filter((item): item is LocalWorkflowSummary => item !== null);
     return { items, offline: false };
   } catch (error) {
+    if (
+      error instanceof LocalWorkflowCommandError &&
+      (error.code === "CONNECTION_UNAVAILABLE" || error.code === "UNSUPPORTED_COMMAND")
+    ) {
+      return { items: [], offline: true };
+    }
     return {
       items: [],
       offline: true,
@@ -314,63 +496,48 @@ export async function getLocalWorkflow(
   slug: string,
   options: LocalWorkflowApiOptions = {}
 ): Promise<LocalWorkflowDocument> {
-  const fetcher = options.fetcher ?? fetch;
-  const baseUrl = normalizeBaseUrl(options.baseUrl);
-  const response = await fetcher(
-    `${baseUrl}/api/v1/workflows/local/${encodeURIComponent(slug)}`,
-    {
-      method: "GET",
-      credentials: "include",
-      headers: { Accept: "application/json" },
-      signal: options.signal,
-    }
-  );
-  if (!response.ok) {
-    throw new Error(`Failed to load workflow "${slug}" (HTTP ${response.status})`);
+  const response = await runWorkflowCommand("get_local_workflow", { slug }, options);
+  if (response.status !== "ok") {
+    throwForCommandFailure("get_local_workflow", response);
   }
 
-  const rawBody = await response.text();
-  const parsed: unknown = JSON.parse(rawBody);
+  const parsed = response.data;
+  if (!isPlainRecord(parsed)) {
+    throw new LocalWorkflowCommandError(
+      "INVALID_RESPONSE",
+      `Failed to load workflow "${slug}": invalid response payload`
+    );
+  }
 
-  // Support both envelope responses ({ slug, raw_json, sha256, meta }) and direct axis JSON responses.
-  if (
-    isPlainRecord(parsed) &&
-    !("states" in parsed && "start_state" in parsed) &&
-    (typeof parsed.raw_json === "string" ||
-      typeof parsed.content === "string" ||
-      isPlainRecord(parsed.workflow))
-  ) {
-    const rawJsonText =
-      typeof parsed.raw_json === "string"
-        ? parsed.raw_json
-        : typeof parsed.content === "string"
-          ? parsed.content
-          : JSON.stringify(parsed.workflow, null, 2);
-    const sha256 =
-      typeof parsed.sha256 === "string" && parsed.sha256
-        ? parsed.sha256
-        : response.headers.get("X-BAAS-SHA256") ?? (await computeTextSha256Hex(rawJsonText));
-    const name =
-      (typeof parsed.name === "string" && parsed.name) ||
-      (isPlainRecord(parsed.meta) && typeof parsed.meta.name === "string" && parsed.meta.name) ||
-      slug;
-    return {
-      slug,
-      name,
-      rawJsonText,
-      sha256,
-      meta: isPlainRecord(parsed.meta) ? parsed.meta : undefined,
-    };
+  const rawJsonText =
+    typeof parsed.raw_json === "string"
+      ? parsed.raw_json
+      : typeof parsed.content === "string"
+        ? parsed.content
+        : isPlainRecord(parsed.workflow)
+          ? JSON.stringify(parsed.workflow, null, 2)
+          : "";
+  if (!rawJsonText) {
+    throw new LocalWorkflowCommandError(
+      "INVALID_RESPONSE",
+      `Failed to load workflow "${slug}": empty workflow body`
+    );
   }
 
   const sha256 =
-    response.headers.get("X-BAAS-SHA256") ?? (await computeTextSha256Hex(rawBody));
-  const name = isPlainRecord(parsed) && typeof parsed.name === "string" ? parsed.name : slug;
+    typeof parsed.sha256 === "string" && parsed.sha256
+      ? parsed.sha256
+      : await computeTextSha256Hex(rawJsonText);
+  const name =
+    (typeof parsed.name === "string" && parsed.name) ||
+    (isPlainRecord(parsed.meta) && typeof parsed.meta.name === "string" && parsed.meta.name) ||
+    slug;
   return {
-    slug,
+    slug: typeof parsed.slug === "string" && parsed.slug ? parsed.slug : slug,
     name,
-    rawJsonText: rawBody,
+    rawJsonText,
     sha256,
+    meta: isPlainRecord(parsed.meta) ? parsed.meta : undefined,
   };
 }
 
@@ -378,61 +545,42 @@ export async function saveLocalWorkflow(
   input: SaveLocalWorkflowInput,
   options: LocalWorkflowApiOptions = {}
 ): Promise<{ slug: string; sha256: string }> {
-  const fetcher = options.fetcher ?? fetch;
-  const baseUrl = normalizeBaseUrl(options.baseUrl);
-  const response = await fetcher(
-    `${baseUrl}/api/v1/workflows/local/${encodeURIComponent(input.slug)}`,
-    {
-      method: "PUT",
-      credentials: "include",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({
-        raw_json: input.rawJsonText,
-        sha256: input.sha256,
-        expected_revision: input.expectedRevision ?? undefined,
-        name: input.name,
-        hub_version_id: input.hubVersionId,
-        baas_cpp_commit: input.baasCppCommit,
-        resource_identity: input.resourceIdentity,
-        server: input.server,
-        language: input.language,
-        meta: input.meta,
-      }),
-      signal: options.signal,
-    }
-  );
+  const payload: Record<string, unknown> = {
+    slug: input.slug,
+    raw_json: input.rawJsonText,
+  };
+  if (input.sha256 !== undefined) payload.sha256 = input.sha256;
+  if (input.expectedRevision !== undefined && input.expectedRevision !== null) {
+    payload.expected_revision = input.expectedRevision;
+  }
+  if (input.name !== undefined) payload.name = input.name;
+  if (input.hubVersionId !== undefined) payload.hub_version_id = input.hubVersionId;
+  if (input.baasCppCommit !== undefined) payload.baas_cpp_commit = input.baasCppCommit;
+  if (input.resourceIdentity !== undefined) payload.resource_identity = input.resourceIdentity;
+  if (input.server !== undefined) payload.server = input.server;
+  if (input.language !== undefined) payload.language = input.language;
+  if (input.meta !== undefined) payload.meta = input.meta;
 
-  if (response.status === 409) {
-    let currentSha: string | undefined;
-    try {
-      const body: unknown = await response.json();
-      currentSha = extractConflictRevision(body);
-    } catch {
-      /* Body may be plain text on conflict. */
-    }
-    throw new LocalWorkflowRevisionConflictError(
-      `Workflow "${input.slug}" changed on disk before save`,
-      currentSha
+  const response = await runWorkflowCommand("save_local_workflow", payload, options);
+  if (response.status !== "ok") {
+    throwForCommandFailure(
+      "save_local_workflow",
+      response,
+      `Workflow "${input.slug}" changed on disk before save`
     );
   }
 
-  if (!response.ok) {
-    throw new Error(`Failed to save workflow "${input.slug}" (HTTP ${response.status})`);
-  }
-
-  let savedSha: string | undefined;
-  try {
-    const body: unknown = await response.json();
-    if (isPlainRecord(body) && typeof body.sha256 === "string") {
-      savedSha = body.sha256;
-    }
-  } catch {
-    /* Fall back to client-computed digest when response body is empty. */
-  }
+  const body = response.data;
+  const savedSlug =
+    isPlainRecord(body) && typeof body.slug === "string" && body.slug ? body.slug : input.slug;
+  const savedSha =
+    isPlainRecord(body) && typeof body.sha256 === "string" && body.sha256
+      ? body.sha256
+      : await computeTextSha256Hex(input.rawJsonText);
 
   return {
-    slug: input.slug,
-    sha256: savedSha ?? (await computeTextSha256Hex(input.rawJsonText)),
+    slug: savedSlug,
+    sha256: savedSha,
   };
 }
 
@@ -441,33 +589,16 @@ export async function deleteLocalWorkflow(
   expectedRevision?: string,
   options: LocalWorkflowApiOptions = {}
 ): Promise<void> {
-  const fetcher = options.fetcher ?? fetch;
-  const baseUrl = normalizeBaseUrl(options.baseUrl);
-  const query = expectedRevision
-    ? `?expected_revision=${encodeURIComponent(expectedRevision)}`
-    : "";
-  const response = await fetcher(
-    `${baseUrl}/api/v1/workflows/local/${encodeURIComponent(slug)}${query}`,
-    {
-      method: "DELETE",
-      credentials: "include",
-      signal: options.signal,
-    }
-  );
-  if (response.status === 409) {
-    let currentSha: string | undefined;
-    try {
-      const body: unknown = await response.json();
-      currentSha = extractConflictRevision(body);
-    } catch {
-      /* Body may be plain text on conflict. */
-    }
-    throw new LocalWorkflowRevisionConflictError(
-      `Workflow "${slug}" changed on disk before delete`,
-      currentSha
-    );
+  const payload: Record<string, unknown> = { slug };
+  if (expectedRevision !== undefined) {
+    payload.expected_revision = expectedRevision;
   }
-  if (!response.ok) {
-    throw new Error(`Failed to delete workflow "${slug}" (HTTP ${response.status})`);
+  const response = await runWorkflowCommand("delete_local_workflow", payload, options);
+  if (response.status !== "ok") {
+    throwForCommandFailure(
+      "delete_local_workflow",
+      response,
+      `Workflow "${slug}" changed on disk before delete`
+    );
   }
 }

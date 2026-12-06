@@ -22,6 +22,7 @@ import {
   Save,
   SkipForward,
   Sparkles,
+  Trash2,
   Undo2,
   Upload,
   Zap,
@@ -35,6 +36,7 @@ import {
   computeTextSha256Hex,
   createDetailTabsState,
   createRuntimeObservationState,
+  deleteLocalWorkflow,
   DetailDock,
   DiagnosticsPanel,
   getLocalWorkflow,
@@ -213,6 +215,15 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
     }
   }, [openAuthoringDocument, selection.source]);
 
+  const triggerReady = useWebSocketStore(
+    (state) =>
+      state._auth_phase === "authenticated" &&
+      state.connections.trigger?.readyState === 1 &&
+      (state.transportMode === "pipe" ||
+        state.transportMode === "shm" ||
+        (state.transportMode === "websocket" && Boolean(state._session?.sessionId)))
+  );
+
   const refreshLocalList = useCallback(async () => {
     setLoadingList(true);
     try {
@@ -226,7 +237,26 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
 
   useEffect(() => {
     void refreshLocalList();
-  }, [refreshLocalList]);
+  }, [refreshLocalList, triggerReady]);
+
+  const handleDeleteLocalWorkflow = useCallback(
+    async (item: LocalWorkflowSummary) => {
+      try {
+        await deleteLocalWorkflow(item.slug, item.sha256);
+        if (selection.source === "local" && selection.id === item.slug) {
+          setLoadedLocalDoc(null);
+          setSelection({ source: "sample", id: SAMPLE_WORKFLOW_ID });
+          setTabsState(createDetailTabsState());
+        }
+        await refreshLocalList();
+      } catch (error) {
+        toast.error(t("autofight.saveFailed"), {
+          description: error instanceof Error ? error.message : String(error),
+        });
+      }
+    },
+    [refreshLocalList, selection, t]
+  );
 
   const selectLocalWorkflow = useCallback(
     async (slug: string) => {
@@ -1049,19 +1079,34 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
                 ))}
 
                 {localList.map((item) => (
-                  <button
+                  <div
                     key={`loc:${item.slug}`}
-                    type="button"
-                    onClick={() => void selectLocalWorkflow(item.slug)}
-                    className={`flex w-full items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors ${
+                    className={`group flex w-full items-center gap-1 rounded-lg transition-colors ${
                       selection.source === "local" && selection.id === item.slug
                         ? "bg-secondary font-semibold text-foreground"
                         : "text-muted-foreground hover:bg-accent hover:text-foreground"
                     }`}
                   >
-                    <FolderOpen className="size-3.5 shrink-0" aria-hidden="true" />
-                    <span className="truncate">{item.name}</span>
-                  </button>
+                    <button
+                      type="button"
+                      onClick={() => void selectLocalWorkflow(item.slug)}
+                      className="flex min-w-0 flex-1 items-center gap-2 px-2 py-1.5 text-left text-xs"
+                    >
+                      <FolderOpen className="size-3.5 shrink-0" aria-hidden="true" />
+                      <span className="truncate">{item.name}</span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-label={`${t("common.delete")} ${item.name}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        void handleDeleteLocalWorkflow(item);
+                      }}
+                      className="mr-1 shrink-0 rounded p-1 text-muted-foreground opacity-0 transition-opacity hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 group-hover:opacity-100"
+                    >
+                      <Trash2 className="size-3" aria-hidden="true" />
+                    </button>
+                  </div>
                 ))}
 
                 {localList.length === 0 ? (

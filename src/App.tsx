@@ -77,7 +77,7 @@ const lowPerformanceVariants: Variants = {
  * Builds a stable key so each profile-specific page instance can preserve its internal state.
  */
 const instanceKeyOf = (page: PageKey, pid?: string) =>
-  page === "home" || page === "scheduler" || page === "configuration" || page === "autofight"
+  page === "home" || page === "scheduler" || page === "configuration"
     ? `${page}:${pid ?? "none"}`
     : page;
 
@@ -115,7 +115,7 @@ export const Main: React.FC = () => {
   useLayoutEffect(
     () =>
       navigationHistory.attach((view) => {
-        if (view.page === "settings" || view.page === "plugins") {
+        if (view.page === "settings" || view.page === "plugins" || view.page === "autofight") {
           setActivePage(view.page);
           return true;
         }
@@ -130,7 +130,7 @@ export const Main: React.FC = () => {
 
   useLayoutEffect(() => {
     navigationHistory.observe(
-      activePage === "settings" || activePage === "plugins"
+      activePage === "settings" || activePage === "plugins" || activePage === "autofight"
         ? { page: activePage }
         : activePid
           ? { page: activePage, profileId: activePid }
@@ -145,7 +145,13 @@ export const Main: React.FC = () => {
 
   // Track every page/profile combination that has been rendered so components keep their local state.
   React.useEffect(() => {
-    if (!activePid && activePage !== "settings" && activePage !== "plugins") return;
+    if (
+      !activePid &&
+      activePage !== "settings" &&
+      activePage !== "plugins" &&
+      activePage !== "autofight"
+    )
+      return;
     setSeenKeys((prev) => (prev.includes(currentKey) ? prev : [...prev, currentKey]));
   }, [activePid, activePage, currentKey]);
 
@@ -179,7 +185,12 @@ export const Main: React.FC = () => {
     }
   }, []);
 
-  if ((!activeProfile || !activePid) && activePage !== "settings" && activePage !== "plugins") {
+  if (
+    (!activeProfile || !activePid) &&
+    activePage !== "settings" &&
+    activePage !== "plugins" &&
+    activePage !== "autofight"
+  ) {
     return (
       <MainLayout activePage={activePage} setActivePage={setActivePage}>
         {null}
@@ -197,6 +208,7 @@ export const Main: React.FC = () => {
           if (
             page !== "settings" &&
             page !== "plugins" &&
+            page !== "autofight" &&
             !profiles.some((profile) => profile.id === pid)
           )
             return null;

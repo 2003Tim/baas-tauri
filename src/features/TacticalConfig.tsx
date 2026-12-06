@@ -92,6 +92,14 @@ const TacticalConfig: React.FC<TacticalConfigProps> = ({ profileId, setActivePag
 
   const [localWorkflows, setLocalWorkflows] = useState<readonly LocalWorkflowSummary[]>([]);
   const [loadingWorkflows, setLoadingWorkflows] = useState(false);
+  const triggerReady = useWebSocketStore(
+    (state) =>
+      state._auth_phase === "authenticated" &&
+      state.connections.trigger?.readyState === 1 &&
+      (state.transportMode === "pipe" ||
+        state.transportMode === "shm" ||
+        (state.transportMode === "websocket" && Boolean(state._session?.sessionId)))
+  );
 
   const refreshWorkflows = useCallback(async () => {
     setLoadingWorkflows(true);
@@ -104,10 +112,10 @@ const TacticalConfig: React.FC<TacticalConfigProps> = ({ profileId, setActivePag
   }, []);
 
   useEffect(() => {
-    if (draft.totalForceFightExecutionBackend === "cpp_workflow") {
+    if (draft.totalForceFightExecutionBackend === "cpp_workflow" && triggerReady) {
       void refreshWorkflows();
     }
-  }, [draft.totalForceFightExecutionBackend, refreshWorkflows]);
+  }, [draft.totalForceFightExecutionBackend, refreshWorkflows, triggerReady]);
 
   const difficulties = staticConfig.total_assault_difficulties?.[serverMap[settings.server]];
   const available = new Set(

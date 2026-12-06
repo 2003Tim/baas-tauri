@@ -61,6 +61,13 @@ const Sidebar: React.FC<SidebarProps> = ({ activePage, setActivePage, desktopExp
   );
   const openAbout = useAboutBaas();
   const navigationButtons = React.useRef<Partial<Record<PageKey, HTMLButtonElement | null>>>({});
+  const lastBaasPageRef = React.useRef<PageKey>("home");
+  React.useEffect(() => {
+    if (activePage !== "autofight") {
+      lastBaasPageRef.current = activePage as PageKey;
+    }
+  }, [activePage]);
+  const activeWorkspace = activePage === "autofight" ? "raid" : "baas";
   const profilePaneRef = React.useRef<HTMLElement>(null);
   const openTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -98,6 +105,17 @@ const Sidebar: React.FC<SidebarProps> = ({ activePage, setActivePage, desktopExp
     cancelClose();
     setPeekContext(null);
   }, [cancelOpen, cancelClose]);
+  const handleSelectWorkspace = React.useCallback(
+    (workspace: "baas" | "raid") => {
+      closePeek();
+      if (workspace === "raid") {
+        setActivePage("autofight");
+      } else {
+        setActivePage(lastBaasPageRef.current === "autofight" ? "home" : lastBaasPageRef.current);
+      }
+    },
+    [closePeek, setActivePage]
+  );
   const hasOpenOverlay = () =>
     Boolean(
       document.querySelector(
@@ -418,7 +436,10 @@ const Sidebar: React.FC<SidebarProps> = ({ activePage, setActivePage, desktopExp
               {t("nav.settings")}
             </span>
           ) : (
-            <WorkspaceSwitcher />
+            <WorkspaceSwitcher
+              activeWorkspace={activeWorkspace}
+              onSelectWorkspace={handleSelectWorkspace}
+            />
           )}
           {!desktopExpanded && peek && (
             <IconTooltip content={t("app.expandSidebar")} side="right">

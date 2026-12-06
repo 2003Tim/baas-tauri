@@ -75,10 +75,9 @@ describe("GO_BAAS Hub client (OpenAPI v1)", () => {
           targetSlug: "tampered_axis",
           expectedSha256: validSha,
           localApiOptions: {
-            baseUrl: "http://127.0.0.1:8190",
-            fetcher: async () => {
+            invoker: async () => {
               localPutCount += 1;
-              return new Response(JSON.stringify({ sha256: validSha }), { status: 200 });
+              return { status: "ok", data: { sha256: validSha } };
             },
           },
         },
@@ -113,14 +112,10 @@ describe("GO_BAAS Hub client (OpenAPI v1)", () => {
           resource_identity: "local-older-resource-sha",
         },
         localApiOptions: {
-          baseUrl: "http://127.0.0.1:8190",
-          fetcher: async (_url, init) => {
+          invoker: async (_command, payload) => {
             localPutCount += 1;
-            savedPayload = JSON.parse(String(init?.body ?? "{}")) as Record<
-              string,
-              unknown
-            >;
-            return new Response(JSON.stringify({ sha256: validSha }), { status: 200 });
+            savedPayload = payload;
+            return { status: "ok", data: { sha256: validSha } };
           },
         },
       },

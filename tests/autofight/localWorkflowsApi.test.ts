@@ -1,20 +1,24 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  deleteLocalWorkflow,
   getLocalWorkflow,
   listLocalWorkflows,
+  LocalWorkflowCommandError,
   LocalWorkflowRevisionConflictError,
   SAMPLE_WORKFLOW_JSON,
   saveLocalWorkflow,
 } from "@/features/auto-fight";
 
-describe("localWorkflows API client", () => {
-  it("parses workflow summaries (including sidecar meta fields) and degrades gracefully when offline", async () => {
+describe("localWorkflows Trigger API client", () => {
+  it("lists workflow summaries over the Trigger channel and degrades cleanly when offline or unsupported", async () => {
     const okResult = await listLocalWorkflows({
-      baseUrl: "http://127.0.0.1:8190",
-      fetcher: async () =>
-        new Response(
-          JSON.stringify({
+      invoker: async (command, payload) => {
+        expect(command).toBe("list_local_workflows");
+        expect(payload).toEqual({});
+        return {
+          status: "ok",
+          data: {
             workflows: [
               {
                 slug: "hovercraft_insane",
@@ -27,9 +31,9 @@ describe("localWorkflows API client", () => {
                 },
               },
             ],
-          }),
-          { status: 200, headers: { "Content-Type": "application/json" } }
-        ),
+          },
+        };
+      },
     });
     expect(okResult.offline).toBe(false);
     expect(okResult.items).toHaveLength(1);
@@ -38,14 +42,25 @@ describe("localWorkflows API client", () => {
     expect(okResult.items[0]?.students).toEqual(["Mika", "Himari"]);
     expect(okResult.items[0]?.hubVersionId).toBe("ver-001");
 
-    const offlineResult = await listLocalWorkflows({
-      baseUrl: "http://127.0.0.1:8190",
-      fetcher: async () => {
-        throw new Error("ECONNREFUSED");
+    const disconnectedResult = await listLocalWorkflows({
+      invoker: async () => {
+        throw new LocalWorkflowCommandError(
+          "CONNECTION_UNAVAILABLE",
+          "Authenticated trigger channel is unavailable"
+        );
       },
     });
-    expect(offlineResult.offline).toBe(true);
-    expect(offlineResult.items).toEqual([]);
+    expect(disconnectedResult.offline).toBe(true);
+    expect(disconnectedResult.items).toEqual([]);
+
+    const unsupportedResult = await listLocalWorkflows({
+      invoker: async () => ({
+        status: "error",
+        error: "Unsupported command 'list_local_workflows'",
+      }),
+    });
+    expect(unsupportedResult.offline).toBe(true);
+    expect(unsupportedResult.items).toEqual([]);
   });
 
   it("preserves lossless raw axis JSON bytes on getLocalWorkflow", async () => {
@@ -60,25 +75,28 @@ describe("localWorkflows API client", () => {
     );
 
     const doc = await getLocalWorkflow("hovercraft_insane", {
-      baseUrl: "http://127.0.0.1:8190",
-      fetcher: async () =>
-        new Response(rawWithExtensions, {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json",
-            "X-BAAS-SHA256": "deadbeef01",
+      invoker: async (command, payload) => {
+        expect(command).toBe("get_local_workflow");
+        expect(payload).toEqual({ slug: "hovercraft_insane" });
+        return {
+          status: "ok",
+          data: {
+            slug: "hovercraft_insane",
+            name: "Hovercraft Insane",
+            raw_json: rawWithExtensions,
+            sha256: "deadbeef01",
           },
-        }),
+        };
+      },
     });
 
     expect(doc.rawJsonText).toBe(rawWithExtensions);
     expect(doc.sha256).toBe("deadbeef01");
   });
 
-  it("uses PUT /api/v1/workflows/local/{slug}, forwards expected_revision, and parses FastAPI 409 detail", async () => {
-    let capturedUrl = "";
-    let capturedMethod = "";
-    let capturedBody = "";
+  it("sends save_local_workflow & delete_local_workflow over Trigger and maps REVISION_CONFLICT", async () => {
+    let capturedCommand = "";
+    let capturedPayload: Record<string, unknown> = {};
     const saved = await saveLocalWorkflow(
       {
         slug: "hovercraft_insane",
@@ -88,19 +106,17 @@ describe("localWorkflows API client", () => {
         resourceIdentity: "7e8ca936",
       },
       {
-        baseUrl: "http://127.0.0.1:8190",
-        fetcher: async (input, init) => {
-          capturedUrl = String(input);
-          capturedMethod = String(init?.method ?? "");
-          capturedBody = String(init?.body ?? "");
-          return new Response(JSON.stringify({ sha256: "next-sha" }), { status: 200 });
+        invoker: async (command, payload) => {
+          capturedCommand = command;
+          capturedPayload = payload;
+          return { status: "ok", data: { slug: "hovercraft_insane", sha256: "next-sha" } };
         },
       }
     );
-    expect(capturedUrl).toBe("http://127.0.0.1:8190/api/v1/workflows/local/hovercraft_insane");
-    expect(capturedMethod).toBe("PUT");
-    expect(JSON.parse(capturedBody).expected_revision).toBe("prev-sha");
-    expect(JSON.parse(capturedBody).baas_cpp_commit).toBe("1533f32");
+    expect(capturedCommand).toBe("save_local_workflow");
+    expect(capturedPayload.slug).toBe("hovercraft_insane");
+    expect(capturedPayload.expected_revision).toBe("prev-sha");
+    expect(capturedPayload.baas_cpp_commit).toBe("1533f32");
     expect(saved.sha256).toBe("next-sha");
 
     let caughtConflict: LocalWorkflowRevisionConflictError | null = null;
@@ -112,17 +128,15 @@ describe("localWorkflows API client", () => {
           expectedRevision: "stale-sha",
         },
         {
-          baseUrl: "http://127.0.0.1:8190",
-          fetcher: async () =>
-            new Response(
-              JSON.stringify({
-                detail: {
-                  code: "REVISION_CONFLICT",
-                  current_revision: "disk-sha-999",
-                },
-              }),
-              { status: 409 }
-            ),
+          invoker: async () => ({
+            status: "error",
+            code: "REVISION_CONFLICT",
+            error: "Workflow file on disk does not match expected_revision",
+            data: {
+              current_revision: "disk-sha-999",
+              current_sha256: "disk-sha-999",
+            },
+          }),
         }
       );
     } catch (err) {
@@ -132,5 +146,18 @@ describe("localWorkflows API client", () => {
     }
     expect(caughtConflict).not.toBeNull();
     expect(caughtConflict?.currentSha256).toBe("disk-sha-999");
+
+    let deletedPayload: Record<string, unknown> = {};
+    await deleteLocalWorkflow("hovercraft_insane", "next-sha", {
+      invoker: async (command, payload) => {
+        expect(command).toBe("delete_local_workflow");
+        deletedPayload = payload;
+        return { status: "ok", data: { ok: true, slug: "hovercraft_insane" } };
+      },
+    });
+    expect(deletedPayload).toEqual({
+      slug: "hovercraft_insane",
+      expected_revision: "next-sha",
+    });
   });
 });

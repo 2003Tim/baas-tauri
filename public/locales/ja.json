@@ -10,7 +10,6 @@
     "maximize": "最大化",
     "minimize": "最小化",
     "modeBaasDescription": "デイリー任務を自動で処理。",
-    "modeInDevelopment": "開発中です。公開をお待ちください。",
     "modeRaidDescription": "総力戦の戦闘をサポート。",
     "restore": "元に戻す",
     "windowControls": "ウィンドウ操作"
@@ -1050,9 +1049,7 @@
     "hubTogglePublish": "Publish",
     "hubVerifiedBadge": "SHA-256 & BAAS_Cpp Verified",
     "hubVersionLabel": "Version Tag",
-    "importInvalidJson": "Imported JSON contains syntax or root structure errors",
     "importJson": "Import JSON",
-    "importSuccess": "Loaded workflow {{name}}",
     "inspectAction": "Inspect action {{name}}",
     "inspectCondition": "Inspect condition {{name}}",
     "inspectEdge": "Inspect transition {{name}}",

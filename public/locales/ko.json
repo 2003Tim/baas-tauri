@@ -10,7 +10,6 @@
     "maximize": "최대화",
     "minimize": "최소화",
     "modeBaasDescription": "일일 임무를 자동으로 처리합니다.",
-    "modeInDevelopment": "개발 중입니다. 기대해 주세요.",
     "modeRaidDescription": "총력전 전투를 지원합니다.",
     "restore": "복원",
     "windowControls": "창 컨트롤"
@@ -1050,9 +1049,7 @@
     "hubTogglePublish": "Publish",
     "hubVerifiedBadge": "SHA-256 & BAAS_Cpp Verified",
     "hubVersionLabel": "Version Tag",
-    "importInvalidJson": "Imported JSON contains syntax or root structure errors",
     "importJson": "Import JSON",
-    "importSuccess": "Loaded workflow {{name}}",
     "inspectAction": "Inspect action {{name}}",
     "inspectCondition": "Inspect condition {{name}}",
     "inspectEdge": "Inspect transition {{name}}",

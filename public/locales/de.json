@@ -10,7 +10,6 @@
     "maximize": "Maximieren",
     "minimize": "Minimieren",
     "modeBaasDescription": "Tägliche Aufgaben automatisch erledigen.",
-    "modeInDevelopment": "In Entwicklung. Bald verfügbar.",
     "modeRaidDescription": "Bei Total-Assault-Kämpfen helfen.",
     "restore": "Wiederherstellen",
     "windowControls": "Fenstersteuerung"
@@ -1050,9 +1049,7 @@
     "hubTogglePublish": "Publish",
     "hubVerifiedBadge": "SHA-256 & BAAS_Cpp Verified",
     "hubVersionLabel": "Version Tag",
-    "importInvalidJson": "Imported JSON contains syntax or root structure errors",
     "importJson": "Import JSON",
-    "importSuccess": "Loaded workflow {{name}}",
     "inspectAction": "Inspect action {{name}}",
     "inspectCondition": "Inspect condition {{name}}",
     "inspectEdge": "Inspect transition {{name}}",
