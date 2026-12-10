@@ -27,6 +27,12 @@
 - `BAAS_Cpp`（**cpp自动战斗**）仍是轴解析、校验、WASM/`--mcp` 与运行时语义的唯一权威；`GO_BAAS` 仍负责产品 API、账号、持久化、工作流生命周期与分发。前端消费版本化 API 和精确锁定的 C++ 契约，不另建语义校验器。
 - 新开发遵循本仓技术栈、组件与主题约定，不直接套用旧 WebUI 的 Next.js / Primer 专属规则。相关文档在 `docs/content/docs/{zh,en}/reference/auto-fight-dev.mdx` 同步维护。
 
+## 跨仓路线图（`roadmap/`）强制同步
+
+- BAAS 全生态研发进度统一维护在 `../blue_archive_auto_script/roadmap/`（`blue_archive_auto_script` 的 `master` 分支，基准 `5158a79ad`；**严禁在本仓复制 `roadmap/` 副本**）。
+- **每次在本仓（含 `BAAS Raid`、`crates/baas-updater`、客户端核心、Android Overlay 或文档站）处理问题、修复 Bug、推进里程碑或新增功能后**，任务收尾前必须定位 `blue_archive_auto_script` 挂载 `master` 的 worktree（`git -C ../blue_archive_auto_script worktree list`），按 `roadmap/README.md` §4–§5 原子完成 5 步同步：更新/新增 `tasks/<id>.md`（真实 commit/PR/验证记录）→ 重算 `ready` 与 DAG 校验 → `02-开发看板.md` → `01-节点推进图.canvas` → `00-总览看板.md` 与 `03-进度总表.md`（UTF-8 + LF）。
+- 仅纯只读问答不触碰 `roadmap/`；跨仓同步文档时同步保持本仓 `docs/content/docs/{zh,en}/reference/` 中英文 1:1 一致；未获明确指令不擅自 `git push`。
+
 ## 创建分支与 worktree
 
 - 创建分支或 worktree 时显式使用 `--no-track`，防止 Git 自动跟踪作为起点的远端分支。分支名默认使用 `codex/<task>`，用户指定名称时遵循用户要求。
