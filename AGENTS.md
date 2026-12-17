@@ -63,12 +63,12 @@
 ## 代码审批门禁、开发者职责边界与合并后阶段总结
 
 1. **所有代码必须经过审批之后才能够合入**：
-   - 任何代码与文档改动合入前，必须通过自动化测试/构建门禁（`tsc`/`vitest`/`i18n:check`/Fumadocs 构建）与实测检查，并由**独立 Reviewer Agent** 按模块审批规则（Review Rubric）逐条核验零违规、在 `../blue_archive_auto_script/roadmap/handoffs/reviews/` 落盘 `PASS` 签字单；严禁开发者自审自合。
+   - 任何代码与文档改动合入前，必须通过自动化测试/构建门禁（`tsc`/`vitest`/`i18n:check`/Fumadocs 构建）与实测检查，并由**独立 Reviewer Agent** 按模块审批规则（Review Rubric）逐条核验零违规、在 `D:/github/_wt/g0-agent-bus/roadmap/handoffs/reviews/` （独立分支 `codex/g0-agent-bus`，禁写 `master`）落盘 `PASS` 签字单；严禁开发者自审自合。
    - **分层放行边界**：本地 `pur1fy_dev` 可凭独立 Reviewer 签字（涉跨仓契约须加总控契约评审签字）自动合入；**规划定稿、合入 `dev`/`main`、`git push`/提 PR 与标准修订提案**必须暂停等待 `@pur1fy` 人工终审。
 2. **严格遵守 `@pur1fy` 职责边界（严禁越界修改 `@Kiramei` 主导模块）**：
    - `@pur1fy` 持续迭代仅限 `pur1fy_dev` 下的 **BAAS Raid 工作台**（`src/features/auto-fight/`、`src/pages/AutoFightPage.tsx`、`src/store/useAutoFight*.ts`、`tests/autofight/`、`WorkspaceSwitcher` Raid 入口）、**文档站**（`docs/content/docs/{zh,en}/`）及最小接入点（`TacticalConfig.tsx`、`WebsocketStore.ts` `auto_fight_event` 回调）。
-   - **严禁越界触碰 `@Kiramei` 主导模块**：`crates/baas-updater/`、`baasx/`、`src-tauri/`、`src-tauri/gen/android/`（含 `bootstrap.py` overlay）、主客户端常规页面（Home/Settings/`VersionOverview`/`ShaDiagnostics`/Setup/Plugins/Scheduler/Android 导航栏）与发版流水线；需联动时一律在 `../blue_archive_auto_script/roadmap/handoffs/contracts/` 输出接口契约或 Issue 提案移交。
+   - **严禁越界触碰 `@Kiramei` 主导模块**：`crates/baas-updater/`、`baasx/`、`src-tauri/`、`src-tauri/gen/android/`（含 `bootstrap.py` overlay）、主客户端常规页面（Home/Settings/`VersionOverview`/`ShaDiagnostics`/Setup/Plugins/Scheduler/Android 导航栏）与发版流水线；需联动时一律在 `D:/github/_wt/g0-agent-bus/roadmap/handoffs/contracts/` 输出接口契约或 Issue 提案移交。
 3. **活标准演进协议（Standard RFC）**：
-   - 分模块审批规则与边界为可演进基线；持续开发中若需调整，须在 `../blue_archive_auto_script/roadmap/handoffs/rfc/` 提交 Standard RFC，经复核与 `@pur1fy` 批准后同步更新本文件，严禁擅自破规合入。
+   - 分模块审批规则与边界为可演进基线；持续开发中若需调整，须在 `D:/github/_wt/g0-agent-bus/roadmap/handoffs/rfc/` 提交 Standard RFC，经复核与 `@pur1fy` 批准后同步更新本文件，严禁擅自破规合入。
 4. **每次代码合并后必须输出阶段总结并写入文档**：
-   - 每次代码合入后，由总控文档组在 `../blue_archive_auto_script/roadmap/stage-summaries/` 归档阶段复盘并完成 `roadmap/` 5 步同步；里程碑级合入须提炼架构/接口/性能结论并中英 1:1 同步写入本仓 `docs/content/docs/{zh,en}/`。
+   - 每次代码合入后，由总控文档组在 `D:/github/_wt/g0-agent-bus/roadmap/stage-summaries/` 归档阶段复盘并完成 `roadmap/` 5 步同步；里程碑级合入须提炼架构/接口/性能结论并中英 1:1 同步写入本仓 `docs/content/docs/{zh,en}/`。
