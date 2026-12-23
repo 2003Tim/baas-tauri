@@ -1,0 +1,230 @@
+---
+title: Battle Data Recorder & ROS 2 MCAP Toolchain
+description: Isolated Conan build, CLI usage, ROS 2 MCAP + Protobuf3 storage contract, and Python/YOLO consumers for BAAS_Cpp baas_battle_collector.
+---
+
+This page documents how to build and use the standalone battle data recording and screenshot benchmarking tools in `BAAS_Cpp` (`apps/tools/battle_recorder/`), along with the ROS 2 MCAP + Protobuf3 storage layout and Python / YOLO consumption workflow. For the underlying `ScreenshotFrame` / `FramePool` design and four-layer CMake boundaries, see [BAAS_Cpp Architecture & Execution Context Specification](./cpp-architecture); for recognition regions and auto-fight development, see [Auto Fight & Recognition Development](./auto-fight-dev).
+
+<Callout type="info" title="Strictly Tools-Only — Zero Production BAAS_APP Pollution">
+  `baas-mcap` and `baas-protobuf` are pulled only when both the Conan option `use_battle_tools=True` and the CMake option `BUILD_BAAS_TOOLS=ON` are enabled. Production `BAAS_APP`, OCR, Android, and default `ctest` builds (`conan-windows-msvc-release-baas`) never download, compile, or link MCAP or Protobuf.
+</Callout>
+
+## Tools & Capabilities
+
+| Target / Module | Path | Responsibility |
+| --- | --- | --- |
+| `baas_battle_collector` | `apps/tools/battle_recorder/baas_battle_collector.cpp` | Enforces lossless `1280×720` paced recording (`10 / 20 / 30` or custom FPS across `session` / `ring_clip` / `still` modes), defaults to standard ROS 2 `.mcap` + `metadata.yaml`, and provides offline `--pack-png-sample` packing and `--recover` journal recovery |
+| `baas_screenshot_bench` | `apps/tools/battle_recorder/baas_screenshot_bench.cpp` | Benchmarks `nemu` / `ldopengl` / `adb` / `scrcpy` screenshot backends at custom target FPS (`p50` / `p95` capture latency, wakeup jitter, and missed-slot rate) |
+| `McapRecorderTest` | `tests/recorder/McapRecorderTest.cpp` | Pure offline CTest suite verifying hand-written CDR1 alignment, multi-chunk MCAP writing, O(1) `mmap` PNG byte-offset extraction, bit-exact PNG-to-MCAP packing, and 100k-frame `labels.pb` throughput |
+| Python consumers | `apps/tools/battle_recorder/python/` | `mcap_dataset_reader.py` (stdlib MCAP Footer/AttachmentIndex parser + O(1) `mmap` frame slicing, no external `mcap` pip package required) and `export_yolo_split.py` (deduplicated keyframe export to Ultralytics YOLO format) |
+
+### How Steady 30 FPS Lossless Recording Works
+
+```mermaid
+flowchart LR
+  Cap["Layer 2: BAASPacedFrameStream<br/>Absolute time grid + Win10 high-res timer + 1.5ms spin"] -->|"O(1) zero-copy ScreenshotFrame handle"| Rec["Layer 3: BattleFrameRecorder<br/>720p check + exact-dup dedup + 48B crash journal"]
+  Rec -->|"Bounded backpressure queue (1024 MiB default)"| Enc["4 Worker Threads<br/>cv::imencode(level=1) + hand-written CDR1"]
+  Enc -->|"reorder_buffer_ commits in entity_id order"| Mcap["McapRos2Writer<br/>8 MiB uncompressed chunks + exact PNG offsets"]
+```
+
+- **Single-pass zero-copy capture**: `NemuScreenshot` reads shared frames over MuMu IPC and runs a fused AVX2 vertical-flip + RGBA→BGR kernel directly into a `FramePool` slot (zero steady-state `malloc/free`, zero `.clone()`), keeping 720p capture latency around `p50 = 5–9 ms`.
+- **Absolute time grid without drift**: `BAASPacedFrameStream` anchors `t0` on `steady_clock` and schedules frame `slot` at `t0 + slot × (1e9 / target_fps)`. `BAASWaitTimer` sleeps via Win10+ `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` until `deadline - 1.5 ms`, then spins lightly with `_mm_pause()` to hit the nanosecond deadline (`jit_p95 ≈ 0.001 ms`). If a capture overruns, `Skip-to-Next-Slot` advances to the next future slot and records `dropped_before` instead of bursting catch-up frames.
+- **Parallel PNG encoding + ordered single-file writes**: Four worker threads encode lossless PNGs in parallel, release `ScreenshotFrame` back to `FramePool` immediately, and commit CDR1 payloads through `reorder_buffer_` in strict `entity_id` order into `8 MiB` uncompressed MCAP chunks (`Compression::None`), avoiding thousands of small loose PNG files while preserving direct O(1) `mmap` byte-offset reads.
+
+## Isolated Conan Recipes & Build Steps
+
+### Zero-Transitive-Dependency Private Recipes
+
+To preserve `BAAS_Cpp`'s `--no-remote` private recipe workflow and SHA-256 source pinning, only two self-contained recipes are added (default versions pinned in `deploy/conan/profiles/dependency-versions-default`):
+
+| Private Recipe | Pinned Version | Transitive Deps | Isolation & Minimalism |
+| --- | --- | --- | --- |
+| `baas-mcap` | `2.2.0` | **0** | `header-library`; defines upstream `MCAP_COMPRESSION_NO_LZ4` and `MCAP_COMPRESSION_NO_ZSTD` (PNG chunks stay uncompressed), pulling neither `lz4` nor `zstd` |
+| `baas-protobuf` | `3.21.12` | **0** | Static library + `protoc`; disables `protobuf_WITH_ZLIB`, `protobuf_BUILD_TESTS`, and shared libs while aligning MSVC `/MD` (zero `abseil`, zero `zlib`) |
+| `Ros2CdrEncoder` | In-repo | **0** | Hand-written OMG CDR1 Little-Endian `sensor_msgs/msg/CompressedImage` encoder/decoder + bundled `.msg` schema, avoiding `fast-cdr` |
+
+### Building & Testing on Windows MSVC
+
+From the `BAAS_Cpp` root inside a **Visual Studio 2022 x64 Developer Command Prompt** (or after running `vcvars64.bat`):
+
+```powershell
+# 1. Export the private Conan recipes (registers recipe metadata only; no download/build)
+python deploy/conan/scripts/manage_recipes.py export --only baas-mcap --only baas-protobuf
+
+# 2. Install the isolated tools toolchain into build/conan/windows-msvc-release-tools
+#    (first run compiles baas-protobuf into the local Conan cache once, then reuses cache)
+conan install deploy/conan `
+  -of build/conan/windows-msvc-release-tools `
+  -pr:h=deploy/conan/profiles/windows-msvc-release `
+  -pr:h=deploy/conan/profiles/dependency-versions-default `
+  -o "&:use_battle_tools=True" `
+  --build=missing `
+  --no-remote
+
+# 3. Configure, build, and run offline MCAP unit tests
+cmake --preset conan-windows-msvc-release-tools --fresh
+cmake --build --preset conan-windows-msvc-release-tools
+ctest --preset conan-windows-msvc-release-tools -V
+```
+
+Key build outputs:
+
+- `build/conan-windows-msvc-release-tools/bin/baas_battle_collector.exe`
+- `build/conan-windows-msvc-release-tools/bin/baas_screenshot_bench.exe`
+- `build/conan-windows-msvc-release-tools/tests/bin/McapRecorderTest.exe`
+- `build/conan-windows-msvc-release-tools/generated/battle_recorder/baas_battle_recording_pb2.py` (Python Protobuf bindings generated by Conan `protoc`)
+
+<Callout type="info" title="Verifying Production Build Isolation">
+  The standard `conan-windows-msvc-release-baas` preset still points to `build/conan/windows-msvc-release-baas/` (`BUILD_BAAS_TOOLS=OFF`). Running `cmake --build --preset conan-windows-msvc-release-baas --target BattleRecorderTest` and `ctest --preset conan-windows-msvc-release-baas -R BAAS_battle_recorder_test` verifies that production targets remain completely free of MCAP and Protobuf dependencies.
+</Callout>
+
+## CLI Usage
+
+### 1. Recording a 30 FPS Battle Session (ROS 2 MCAP Default)
+
+Lock the emulator resolution to `1280×720` (the recorder strictly rejects non-720p starts and auto-seals on mid-run resolution changes) and ensure `adb.exe` is on `PATH`:
+
+```powershell
+.\build\conan-windows-msvc-release-tools\bin\baas_battle_collector.exe `
+  --resource-root D:\github\BAAS_Cpp `
+  --dataset-root D:\github\datasets\baas_autofight_v2 `
+  --sample-id 20261224_cn_nemu_yesod_30fps `
+  --serial 127.0.0.1:16384 `
+  --package com.RoamingStar.BlueArchive `
+  --emulator-dir "E:\mumuplayer\MuMu Player 12" `
+  --emulator mumu `
+  --method nemu `
+  --server CN `
+  --language zh-cn `
+  --mode session `
+  --storage mcap `
+  --fps 30 `
+  --duration 30 `
+  --dedup-exact `
+  --battle-type normal `
+  --slot-count 3 `
+  --max-cost 10.0 `
+  --boss Yesod_Insane_Mock `
+  --formation "Wakamo,Mika (Swimsuit),Kokona,Yuuka (Track),Ako,Nagisa" `
+  --tags "ta_mock,bright_bg,control_states"
+```
+
+Key flags:
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--storage <mcap\|png>` | `mcap` | `mcap` writes single-file ROS 2 MCAP + `metadata.yaml` + `dataset_index.pb`; `png` retains legacy loose PNGs + `timeline/*.npy` + `sample_meta.json` |
+| `--mode <session\|ring_clip\|still>` | `session` | `session` records continuously; `ring_clip` keeps a pre/post ring buffer triggered via `c`; `still` snaps single/burst frames via `s` |
+| `--package <name>` | `auto` | **Required** on emulators with multiple Blue Archive APKs installed (e.g., CN official + Bilibili, or JP + Global) to avoid `Multiple packages detected` |
+| `--fps <double>` | `30` | Custom target FPS (common presets: `10`, `20`, `30`) |
+| `--duration <sec>` | `0` | Auto-seal duration in seconds (`0` seals manually on `q` or `Ctrl+C`) |
+| `--dedup-exact` / `--no-dedup-exact` | Enabled | Deduplicates byte-identical consecutive frames by referencing the prior entity in `TimelineIndex.ref_frame` |
+| `--png-compression <0..9>` | `1` | OpenCV lossless PNG compression level (`1` balances throughput and size) |
+| `--writer-threads <n>` / `--max-buffer-mb <mb>` | `4` / `1024` | Worker thread count and hard RAM cap for the encoding queue (non-blocking drop counted in `writer_dropped`) |
+| `--preset <json>` | None | Load default flags from a JSON preset; explicit CLI options always override preset values |
+
+Interactive console controls (pure CLI, no global OS hotkeys):
+
+- `m`: set manual flag bit on the current frame (`manual_flags |= 1`)
+- `c`: trigger a `ring_clip` save (`--pre-sec` + `--post-sec`)
+- `s`: capture a `still` frame or burst (`--still-burst`)
+- `p`: pause / resume frame queueing
+- `i`: print live status (ticks, duplicate ratio, capture latency, jitter, queue RAM, drops)
+- `q` or `Ctrl+C`: drain workers and seal cleanly
+
+### 2. Offline Packing of Legacy PNG Samples (`--pack-png-sample`)
+
+Runs fully offline (no device connection required) and streams existing `frames/*.png` + `timeline/*.npy` + `sample_meta.json` **bit-for-bit without re-encoding** into `.mcap + metadata.yaml`, updating root `dataset_index.pb`:
+
+```powershell
+.\build\conan-windows-msvc-release-tools\bin\baas_battle_collector.exe `
+  --dataset-root D:\github\datasets\baas_autofight_v2 `
+  --pack-png-sample D:\github\datasets\baas_autofight_v2\samples\<sample_id> `
+  --output-dir D:\github\datasets\baas_autofight_v2\samples\<sample_id>
+```
+
+(Omitting `--output-dir` writes directly into the source sample directory; original `frames/` and `timeline/` directories are left intact until you verify and clean them up.)
+
+### 3. Crash Recovery & Screenshot Benchmarking
+
+```powershell
+# Recover an interrupted legacy PNG session from timeline.journal
+.\build\conan-windows-msvc-release-tools\bin\baas_battle_collector.exe `
+  --dataset-root D:\github\datasets\baas_autofight_v2 `
+  --recover D:\github\datasets\baas_autofight_v2\samples\<sample_id>
+
+# Benchmark a screenshot backend (e.g. MuMu Nemu at 30 FPS for 10 seconds)
+.\build\conan-windows-msvc-release-tools\bin\baas_screenshot_bench.exe `
+  --resource-root D:\github\BAAS_Cpp `
+  --serial 127.0.0.1:16384 `
+  --package com.RoamingStar.BlueArchive `
+  --emulator-dir "E:\mumuplayer\MuMu Player 12" `
+  --method nemu `
+  --fps 30 `
+  --duration 10
+```
+
+## Output Storage Layout & Protobuf Contract
+
+Each MCAP sample collapses to two immutable files plus one optional mutable label sidecar:
+
+```text
+<dataset_root>/
+├── dataset_index.pb                  # Root dataset index (Protobuf3 DatasetIndex)
+└── samples/
+    └── <sample_id>/
+        ├── <sample_id>_0.mcap        # Immutable recording (ROS 2 CDR frames + Protobuf3 attachments)
+        ├── metadata.yaml             # Standard ROS 2 rosbag2 v5 metadata (works with ros2 bag info / play)
+        └── labels.pb                 # Optional mutable sidecar: columnar BattleLabelTable from annotator
+```
+
+Records stored inside `<sample_id>_0.mcap`:
+
+| Section | Name / Topic | Encoding | Contents |
+| --- | --- | --- | --- |
+| Topic Message | `/baas/frame/compressed` | ROS 2 `cdr` + `ros2msg` (`sensor_msgs/msg/CompressedImage`) | Lossless PNG frames (`format="png"`) in `8 MiB` uncompressed chunks (`Compression::None`) |
+| Attachment | `baas/sample_meta.pb` | `application/x-protobuf` (`SampleMetadata`) | Recording config, server, resolution, formation, tags, actual FPS, and `p50`/`p95`/jitter stats (summarized in `metadata.yaml` `custom_data`) |
+| Attachment | `baas/timeline_index.pb` | `application/x-protobuf` (`TimelineIndex`) | Packed columnar timeline (`scheduled_us`, `capture_start_us`, `capture_done_us`, `jitter_us`, `ref_frame`, `manual_flags`, `dropped_before`, `record_flags`) plus entity-level `entity_mcap_png_offset` / `entity_mcap_png_length` |
+
+The canonical schema lives in `BAAS_Cpp` at `apps/tools/battle_recorder/proto/baas_battle_recording.proto` (`package baas.recording.v1`: `SampleMetadata`, `TimelineIndex`, `BattleLabelTable`, `DatasetIndex`). `BattleLabelTable` stores packed frame columns and CSR-packed YOLO bounding boxes (`yolo_box_offset` + `yolo_cls/cx/cy/w/h/conf`); a 100,000-frame benchmark with 500,000 YOLO boxes measures `12.87 MiB`, `8.35 ms` write, and `20.07 ms` read in C++.
+
+## Python Reader & YOLO Export
+
+### 1. O(1) `mmap` Frame Reader & Sidecar Labels
+
+`apps/tools/battle_recorder/python/mcap_dataset_reader.py` parses the MCAP EOF Footer and `AttachmentIndex` using Python stdlib only (**no external `mcap` pip package required**; only `protobuf`, plus optional `numpy`/`opencv-python` for image decoding). Opening a ~900 MiB `.mcap` takes ~`0.5 ms` and random `mmap` PNG slicing takes ~`0.3 ms`:
+
+```python
+import sys
+from pathlib import Path
+
+sys.path.insert(0, r"D:\github\BAAS_Cpp\apps\tools\battle_recorder\python")
+sys.path.insert(
+    0,
+    r"D:\github\BAAS_Cpp\build\conan-windows-msvc-release-tools\generated\battle_recorder",
+)
+
+from mcap_dataset_reader import McapBattleSample
+
+sample_dir = Path(r"D:\github\datasets\baas_autofight_v2\samples\<sample_id>")
+with McapBattleSample(sample_dir) as sample:
+    print(sample.meta.sample_id, sample.frame_count, sample.entity_count)
+    png_bytes = sample.get_frame_png_bytes(0)  # O(1) mmap raw lossless PNG bytes
+    img_bgr = sample.read_frame_bgr(0)         # Decoded 1280x720 BGR ndarray
+    labels = sample.load_labels()              # BattleLabelTable if labels.pb exists
+```
+
+> If your annotator or training environment runs a newer Python `protobuf` major version (such as `5.x` / `6.x`), recompile the same `baas_battle_recording.proto` with a matching `protoc` / `grpcio-tools`—Protobuf3 binary wire format is 100% compatible across versions.
+
+### 2. Streaming Export to Ultralytics YOLO Layout
+
+After annotation, run `export_yolo_split.py` to export deduplicated labeled keyframes (with contiguous per-sample tail train/val splits to prevent frame leakage) into an ephemeral Ultralytics layout (`images/{train,val}`, `labels/{train,val}`, `data.yaml`) while keeping `.mcap + labels.pb` as the single source of truth:
+
+```powershell
+$env:PYTHONPATH = "D:\github\BAAS_Cpp\apps\tools\battle_recorder\python;D:\github\BAAS_Cpp\build\conan-windows-msvc-release-tools\generated\battle_recorder"
+python D:\github\BAAS_Cpp\apps\tools\battle_recorder\python\export_yolo_split.py `
+  --samples-root D:\github\datasets\baas_autofight_v2\samples `
+  --output-dir D:\tmp\yolo_export `
+  --val-ratio 0.15 `
+  --stride 1
+```

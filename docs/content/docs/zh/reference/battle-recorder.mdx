@@ -1,0 +1,229 @@
+---
+title: 战斗数据录制器与 ROS 2 MCAP 工具链
+description: BAAS_Cpp 720p 无损定频录制器（baas_battle_collector）、零传递依赖 Conan 私有配方、ROS 2 MCAP + Protobuf3 格式与 Python/YOLO 消费指南。
+---
+
+本页说明 `BAAS_Cpp` 中独立战斗数据录制与截图压测工具（`apps/tools/battle_recorder/`）的隔离构建方式、CLI 用法、输出数据契约与 Python 读取/YOLO 导出流程。关于底层 `ScreenshotFrame` / `FramePool` 帧池与四层架构约束，见[BAAS_Cpp 架构与执行上下文规范](./cpp-architecture)；关于识别区域与自动战斗开发，见[自动战斗与识别开发](./auto-fight-dev)。
+
+<Callout type="info" title="工具链完全隔离，生产 BAAS_APP 零污染">
+  录制工具仅在同时开启 Conan 选项 `use_battle_tools=True` 与 CMake 选项 `BUILD_BAAS_TOOLS=ON` 时引入 `baas-mcap` 与 `baas-protobuf`。默认桌面 `BAAS_APP`、OCR、Android 及常规 `ctest`（`conan-windows-msvc-release-baas`）不会下载、编译或链接任何 MCAP / Protobuf 依赖。
+</Callout>
+
+## 工具与核心能力
+
+| 可执行 / 模块 | 路径 | 职责 |
+| --- | --- | --- |
+| `baas_battle_collector` | `apps/tools/battle_recorder/baas_battle_collector.cpp` | 强制 `1280×720` 无损定频录制（支持 `10 / 20 / 30` 等自定义 FPS、`session` / `ring_clip` / `still` 三模式），默认输出标准 ROS 2 `.mcap` + `metadata.yaml`，同时提供 `--pack-png-sample` 离线打包与 `--recover` 崩溃恢复 |
+| `baas_screenshot_bench` | `apps/tools/battle_recorder/baas_screenshot_bench.cpp` | 对 `nemu` / `ldopengl` / `adb` / `scrcpy` 截图后端执行自定义 FPS 稳定性压测（输出 `p50` / `p95` 耗时、唤醒抖动与丢拍率） |
+| `McapRecorderTest` | `tests/recorder/McapRecorderTest.cpp` | 纯离线 CTest 单测：覆盖手写 CDR1 编码对齐、多 Chunk MCAP 写入与 `mmap` O(1) PNG 字节偏移校验、存量 PNG 逐字节打包及 10 万帧 `labels.pb` 性能验证 |
+| Python 消费端 | `apps/tools/battle_recorder/python/` | `mcap_dataset_reader.py`（纯标准库解析 MCAP Footer/AttachmentIndex + `mmap` O(1) 读帧，无需安装 `mcap` pip 包）与 `export_yolo_split.py`（去重关键帧流式导出 Ultralytics YOLO 数据集） |
+
+### 为什么能稳定跑到 30 FPS 无损录制
+
+```mermaid
+flowchart LR
+  Cap["Layer 2: BAASPacedFrameStream<br/>绝对时间网格 + Win10 高精度定时器 + 1.5ms 自旋"] -->|"ScreenshotFrame O(1) 零拷贝句柄"| Rec["Layer 3: BattleFrameRecorder<br/>720p 强校验 + 精确静帧去重 + 48B 崩溃日志"]
+  Rec -->|"有界背压队列 (默认 1024 MiB)"| Enc["4 线程并行 PNG 编码<br/>cv::imencode(level=1) + 手写 CDR1 打包"]
+  Enc -->|"reorder_buffer_ 按 entity_id 有序提交"| Mcap["McapRos2Writer<br/>8 MiB 未压缩 Chunk 顺序写 .mcap + 记录 PNG 偏移"]
+```
+
+- **单趟零拷贝取帧**：`NemuScreenshot` 经 MuMu IPC 读共享帧后由单趟 AVX2 融合核直接完成翻转 + RGBA→BGR 并写入 `FramePool` 槽位（稳态零 `malloc/free`、零 `.clone()`），720p 单帧取图 `p50` 约 `5–9 ms`。
+- **绝对时间网格防漂移**：`BAASPacedFrameStream` 以 `steady_clock` 锚定 `t0`，第 `slot` 帧目标时刻为 `t0 + slot × (1e9 / target_fps)`；`BAASWaitTimer` 先以 Win10+ `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` 睡眠至 `deadline - 1.5 ms`，再用 `_mm_pause()` 轻自旋卡准纳秒级截止点（实测 `jit_p95 ≈ 0.001 ms`）。若单帧超时，按 `Skip-to-Next-Slot` 对齐下一整拍并计入 `dropped_before`，不连拍补帧。
+- **并行编码 + 有序单文件写盘**：4 核并行无损 PNG 编码后立即归还 `FramePool`，经 `reorder_buffer_` 按 `entity_id` 顺序写入 `8 MiB` 未压缩 Chunk（`Compression::None`），既避免 NTFS 写入上万零散小 PNG 的元数据开销，又确保每帧 PNG 原始字节可直接通过文件偏移 `mmap` O(1) 读取。
+
+## 隔离 Conan 配方与构建方法
+
+### 新增的零传递依赖私有配方
+
+为遵守 `BAAS_Cpp` 的 `--no-remote` 私有配方与 `sha256` 源码锁定规范，仓库仅新增 2 个零传递依赖配方（均在 `deploy/conan/profiles/dependency-versions-default` 锁定默认版本）：
+
+| 私有配方 | 锁定版本 | 传递依赖 | 精简与隔离设计 |
+| --- | --- | --- | --- |
+| `baas-mcap` | `2.2.0` | **0** | `header-library`；注入官方宏 `MCAP_COMPRESSION_NO_LZ4` 与 `MCAP_COMPRESSION_NO_ZSTD`（图像 Chunk 本身不二次压缩），不拉取 `lz4` / `zstd` |
+| `baas-protobuf` | `3.21.12` | **0** | 静态库 + `protoc`；关闭 `protobuf_WITH_ZLIB`、`protobuf_BUILD_TESTS`、`protobuf_BUILD_SHARED_LIBS` 并对齐 MSVC `/MD`，零 `abseil`、零 `zlib` |
+| `Ros2CdrEncoder` | 仓内实现 | **0** | 手写 OMG CDR1 Little-Endian `sensor_msgs/msg/CompressedImage` 编解码与自包含 `.msg` Schema，免引 `fast-cdr` |
+
+### Windows MSVC 构建与单测步骤
+
+在 `BAAS_Cpp` 仓库根目录打开 **Visual Studio 2022 x64 开发者命令行**（或先调用 `vcvars64.bat`）：
+
+```powershell
+# 1. 导出私有 Conan 配方（仅注册配方元数据，不下载/不编译）
+python deploy/conan/scripts/manage_recipes.py export --only baas-mcap --only baas-protobuf
+
+# 2. 安装独立工具链到 build/conan/windows-msvc-release-tools（首次会本地编译 baas-protobuf 进 Conan 缓存）
+conan install deploy/conan `
+  -of build/conan/windows-msvc-release-tools `
+  -pr:h=deploy/conan/profiles/windows-msvc-release `
+  -pr:h=deploy/conan/profiles/dependency-versions-default `
+  -o "&:use_battle_tools=True" `
+  --build=missing `
+  --no-remote
+
+# 3. 使用独立工具 Preset 配置、编译并运行离线单测
+cmake --preset conan-windows-msvc-release-tools --fresh
+cmake --build --preset conan-windows-msvc-release-tools
+ctest --preset conan-windows-msvc-release-tools -V
+```
+
+构建完成后主要产物：
+
+- `build/conan-windows-msvc-release-tools/bin/baas_battle_collector.exe`
+- `build/conan-windows-msvc-release-tools/bin/baas_screenshot_bench.exe`
+- `build/conan-windows-msvc-release-tools/tests/bin/McapRecorderTest.exe`
+- `build/conan-windows-msvc-release-tools/generated/battle_recorder/baas_battle_recording_pb2.py`（由 Conan 内 `protoc` 自动生成的 Python Protobuf 绑定）
+
+<Callout type="info" title="生产 Preset 验证">
+  常规 `conan-windows-msvc-release-baas` 仍指向 `build/conan/windows-msvc-release-baas/`（`BUILD_BAAS_TOOLS=OFF`），运行 `cmake --build --preset conan-windows-msvc-release-baas --target BattleRecorderTest` 与 `ctest --preset conan-windows-msvc-release-baas -R BAAS_battle_recorder_test` 可随时验证生产构建零 MCAP / Protobuf 依赖。
+</Callout>
+
+## CLI 使用方法
+
+### 1. 录制 30 FPS 战斗样本（默认 ROS 2 MCAP）
+
+运行前请将模拟器分辨率锁定为 `1280×720`（录制器强制校验，非 720p 会直接拒绝启动；录中分辨率突变会自动安全封口），并确保 `adb.exe` 位于 `PATH` 中：
+
+```powershell
+.\build\conan-windows-msvc-release-tools\bin\baas_battle_collector.exe `
+  --resource-root D:\github\BAAS_Cpp `
+  --dataset-root D:\github\datasets\baas_autofight_v2 `
+  --sample-id 20261224_cn_nemu_yesod_30fps `
+  --serial 127.0.0.1:16384 `
+  --package com.RoamingStar.BlueArchive `
+  --emulator-dir "E:\mumuplayer\MuMu Player 12" `
+  --emulator mumu `
+  --method nemu `
+  --server CN `
+  --language zh-cn `
+  --mode session `
+  --storage mcap `
+  --fps 30 `
+  --duration 30 `
+  --dedup-exact `
+  --battle-type normal `
+  --slot-count 3 `
+  --max-cost 10.0 `
+  --boss Yesod_Insane_Mock `
+  --formation "Wakamo,Mika (Swimsuit),Kokona,Yuuka (Track),Ako,Nagisa" `
+  --tags "ta_mock,bright_bg,control_states"
+```
+
+关键参数说明：
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `--storage <mcap\|png>` | `mcap` | `mcap` 输出单文件 ROS 2 MCAP + `metadata.yaml` + `dataset_index.pb`；`png` 为兼容旧版零散 PNG + `timeline/*.npy` + `sample_meta.json` |
+| `--mode <session\|ring_clip\|still>` | `session` | `session` 整段录制；`ring_clip` 环形缓冲按 `c` 键落盘前 `--pre-sec` + 后 `--post-sec` 难例片段；`still` 按 `s` 键单拍/连拍 |
+| `--package <name>` | `auto` | 模拟器同时安装了多服客户端（如官服 + B 服，或日服 + 国际服）时**必须显式指定**包名，避免 `Multiple packages detected` |
+| `--fps <double>` | `30` | 自定义目标帧率（常用 `10` / `20` / `30`） |
+| `--duration <sec>` | `0` | 自动封口时长（秒）；`0` 表示手动按 `q` 或 `Ctrl+C` 封口退出 |
+| `--dedup-exact` / `--no-dedup-exact` | 开启 | 连续逐字节一致的静帧仅写 1 份实体 PNG，其余帧在 `TimelineIndex.ref_frame` 中引用原实体 |
+| `--png-compression <0..9>` | `1` | OpenCV 无损 PNG 压缩等级（推荐 `1` 兼顾速度与体积） |
+| `--writer-threads <n>` / `--max-buffer-mb <mb>` | `4` / `1024` | 编码工作线程数与队列内存硬上限（触发上限时非阻塞丢帧并记入 `writer_dropped`） |
+| `--preset <json>` | 无 | 从 JSON 文件载入默认参数；命令行显式传入的同名选项优先级更高 |
+
+交互式控制台快捷键（纯 CLI，无全局热键冲突）：
+
+- `m`：给当前帧打手动标记（`manual_flags |= 1`）
+- `c`：在 `ring_clip` 模式下触发一次前后窗口切片落盘
+- `s`：在 `still` 模式下触发一次单拍/连拍（数量由 `--still-burst` 控制）
+- `p`：暂停 / 恢复入队
+- `i`：打印当前实时统计（ticks、去重率、抓图耗时、抖动、队列占用、丢拍数）
+- `q` 或 `Ctrl+C`：排空队列并安全封口退出
+
+### 2. 离线打包存量 PNG 样本（`--pack-png-sample`）
+
+纯离线模式，无需连接设备或模拟器，将旧版 `frames/*.png + timeline/*.npy + sample_meta.json` **逐字节无重编码**打包为 `.mcap + metadata.yaml`，并原子更新根目录 `dataset_index.pb`：
+
+```powershell
+.\build\conan-windows-msvc-release-tools\bin\baas_battle_collector.exe `
+  --dataset-root D:\github\datasets\baas_autofight_v2 `
+  --pack-png-sample D:\github\datasets\baas_autofight_v2\samples\<sample_id> `
+  --output-dir D:\github\datasets\baas_autofight_v2\samples\<sample_id>
+```
+
+（省略 `--output-dir` 时默认直接写入源样本目录；不会自动删除原有 `frames/`/`timeline/`，校验确认后可手动清理。）
+
+### 3. 崩溃恢复与截图压测
+
+```powershell
+# 从意外中断残留的 timeline.journal 恢复旧版 PNG 样本
+.\build\conan-windows-msvc-release-tools\bin\baas_battle_collector.exe `
+  --dataset-root D:\github\datasets\baas_autofight_v2 `
+  --recover D:\github\datasets\baas_autofight_v2\samples\<sample_id>
+
+# 截图后端定频压测（例如测试 MuMu Nemu 30 FPS 持续 10 秒）
+.\build\conan-windows-msvc-release-tools\bin\baas_screenshot_bench.exe `
+  --resource-root D:\github\BAAS_Cpp `
+  --serial 127.0.0.1:16384 `
+  --package com.RoamingStar.BlueArchive `
+  --emulator-dir "E:\mumuplayer\MuMu Player 12" `
+  --method nemu `
+  --fps 30 `
+  --duration 10
+```
+
+## 输出数据结构与 Protobuf 契约
+
+单次 MCAP 录制的磁盘布局彻底收敛为 2 个只读文件 + 1 个可选标注侧车文件：
+
+```text
+<dataset_root>/
+├── dataset_index.pb                  # 根数据集索引（Protobuf3 DatasetIndex）
+└── samples/
+    └── <sample_id>/
+        ├── <sample_id>_0.mcap        # 不可变数据包（ROS 2 CDR 帧流 + Protobuf3 附件）
+        ├── metadata.yaml             # 标准 ROS 2 rosbag2 v5 元数据（可直接 ros2 bag info / play）
+        └── labels.pb                 # 可选可变侧车：标注器保存的列式 BattleLabelTable
+```
+
+`<sample_id>_0.mcap` 内部组成：
+
+| 区块类型 | 名称 / Topic | 编码格式 | 内容 |
+| --- | --- | --- | --- |
+| Topic Message | `/baas/frame/compressed` | ROS 2 `cdr` + `ros2msg` (`sensor_msgs/msg/CompressedImage`) | 无损 PNG 字节流（`format="png"`），写入 `8 MiB` 未压缩 Chunk（`Compression::None`） |
+| Attachment | `baas/sample_meta.pb` | `application/x-protobuf` (`SampleMetadata`) | 录制配置、服务器、分辨率、配队、标签、实测 FPS 与 `p50`/`p95`/抖动统计（核心摘要同步镜像至 `metadata.yaml` 的 `custom_data`） |
+| Attachment | `baas/timeline_index.pb` | `application/x-protobuf` (`TimelineIndex`) | 全列式 packed 时间线（`scheduled_us`、`capture_start_us`、`capture_done_us`、`jitter_us`、`ref_frame`、`manual_flags`、`dropped_before`、`record_flags`）及实体级 `entity_mcap_png_offset` / `entity_mcap_png_length` |
+
+完整 Schema 定义位于 `BAAS_Cpp` 的 `apps/tools/battle_recorder/proto/baas_battle_recording.proto`（包名 `baas.recording.v1`，共 4 个核心消息：`SampleMetadata`、`TimelineIndex`、`BattleLabelTable`、`DatasetIndex`）。其中 `BattleLabelTable` 采用列式 packed 标量 + CSR 压缩 YOLO 框数组（`yolo_box_offset` + `yolo_cls/cx/cy/w/h/conf`），10 万帧含 50 万个 YOLO 框实测仅 `12.87 MiB`，C++ 写盘 `8.35 ms`、读回 `20.07 ms`。
+
+## Python 读取与 YOLO 训练导出
+
+### 1. O(1) `mmap` 读取单帧与标注侧车
+
+`apps/tools/battle_recorder/python/mcap_dataset_reader.py` 通过纯标准库解析 MCAP EOF Footer 与 `AttachmentIndex`（**无需安装外部 `mcap` pip 包**，仅需 `protobuf` 与可选 `numpy`/`opencv-python`），打开 `900 MiB` 级录制包仅需约 `0.5 ms`，读取任意帧 PNG 切片约 `0.3 ms`：
+
+```python
+import sys
+from pathlib import Path
+
+sys.path.insert(0, r"D:\github\BAAS_Cpp\apps\tools\battle_recorder\python")
+sys.path.insert(
+    0,
+    r"D:\github\BAAS_Cpp\build\conan-windows-msvc-release-tools\generated\battle_recorder",
+)
+
+from mcap_dataset_reader import McapBattleSample
+
+sample_dir = Path(r"D:\github\datasets\baas_autofight_v2\samples\<sample_id>")
+with McapBattleSample(sample_dir) as sample:
+    print(sample.meta.sample_id, sample.frame_count, sample.entity_count)
+    png_bytes = sample.get_frame_png_bytes(0)  # O(1) mmap 原始无损 PNG 字节
+    img_bgr = sample.read_frame_bgr(0)         # 解码为 1280x720 BGR ndarray
+    labels = sample.load_labels()              # 若存在 labels.pb 则返回 BattleLabelTable
+```
+
+> 若标注器 / 训练环境使用与 C++ `3.21.12` 不同大版本的 Python `protobuf`（例如 `5.x` / `6.x`），只需用目标 Python 环境的 `protoc` / `grpcio-tools` 重新编译同一份 `baas_battle_recording.proto` 生成 `_pb2.py` 即可——Protobuf3 二进制线格式跨版本 100% 互通。
+
+### 2. 流式导出 Ultralytics YOLO 数据集
+
+标注完成后，使用 `export_yolo_split.py` 按「单样本尾部时间切分防泄漏 + `entity_id` 去重」将已标注关键帧从 `.mcap + labels.pb` 导出为标准 Ultralytics 目录（`images/{train,val}`、`labels/{train,val}`、`data.yaml`），原始真源始终只维护 `.mcap + labels.pb`：
+
+```powershell
+$env:PYTHONPATH = "D:\github\BAAS_Cpp\apps\tools\battle_recorder\python;D:\github\BAAS_Cpp\build\conan-windows-msvc-release-tools\generated\battle_recorder"
+python D:\github\BAAS_Cpp\apps\tools\battle_recorder\python\export_yolo_split.py `
+  --samples-root D:\github\datasets\baas_autofight_v2\samples `
+  --output-dir D:\tmp\yolo_export `
+  --val-ratio 0.15 `
+  --stride 1
+```
