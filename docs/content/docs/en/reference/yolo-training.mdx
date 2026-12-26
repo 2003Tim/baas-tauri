@@ -1,0 +1,325 @@
+---
+title: BAAS YOLO Training, Slurm Orchestration & Quantization Guide
+description: Authoritative engineering specification for dual-track BAAS YOLO model training (fine-grained production vs offline coarse pre-labeling), 640×384 rectangular optimization, ModelScope data audit & visualization gates, 2.5D augmentation recipes, Slurm multi-GPU scheduling, multi-method quantization comparison, and G0–G5 release gates.
+---
+
+This page specifies the end-to-end engineering rules for **BAAS Auto-Fight YOLO Object Detection** across both training tracks (production fine-grained multi-class recognition and offline coarse pre-labeling localization): ModelScope dataset locking & visual sanity audits, 2.5D combat augmentation recipes, Slurm cluster orchestration, automated loss diagnostics, multi-method quantization benchmarks, and `BAAS_Cpp` / `BAAS_resource` release gates. For dataset SSOT storage and annotation rules, see [BAAS YOLO Dataset Rules](./yolo-dataset-rules); for recorder builds and MCAP layout, see [Battle Data Recorder & ROS 2 MCAP Toolchain](./battle-recorder); for runtime tracking and retreat detection, see [Auto-Fight & Recognition Development](./auto-fight-dev); for C++ execution context and Slim ORT boundaries, see [BAAS_Cpp Architecture & Execution Context Specification](./cpp-architecture).
+
+<Callout type="warn" title="Six Mandatory Training & Acceptance Invariants">
+  1. **Pinned ModelScope Snapshot & Automated Pre-Training Visual Audit**: Every training run must bind to an immutable **ModelScope `Pur1fy/BAAS-Dataset`** commit SHA / tag. Stage 0 must pass automated integrity checks (failing closed on corrupt images, out-of-range boxes, or split leakage) and generate **4 sampled visualization sheets** archived for on-demand inspection—**without blocking GPU jobs on mandatory manual sign-off**.
+  2. **Strict Dual-Track Model & Augmentation Isolation**: Production fine-grained models and the offline coarse `student` pre-labeling locator must be exported, augmented (hue-preserving vs strong appearance desensitization), and evaluated separately. The offline coarse locator **never** enters `BAAS_Cpp/resources.lock.json`.
+  3. **1:1 `640×384` Preprocessing Geometry Parity**: When migrating `1280×720` (16:9) frames to `640×384`, training/export LetterBox geometry and `BAAS_yolo.cpp` preprocessing must match pixel-for-pixel in Gate G3, eliminating the 12 px (`24 px` in 720p) vertical offset mismatch.
+  4. **Slurm Resource Efficiency & Anti-IOPS Discipline**: For lightweight `n/s` models, prefer **1-GPU-per-job × Job Array parallelism** over small-model multi-GPU DDP; archive datasets into read-only `.tar` bundles and unpack to node-local `$SLURM_TMPDIR` or RAM to prevent NFS/Lustre small-file IOPS saturation; run Stage 0 audits and Stage 4 CPU quantization/benchmarks strictly on CPU partitions.
+  5. **Immutable `RunSpec` & Zero Silent Fallback**: Every run writes a self-describing directory (`run.yaml`, `status.json`, curves, exports, benchmarks) with `USR1` graceful preemption requeue. On OOM, unsupported ops, or gate failure, stop cleanly with structured diagnostics—**never** silently reduce `batch`, `imgsz`, precision, or switch backend.
+  6. **Automation Stops at `Local Candidate`**: Models and quantized variants must clear **G0–G5 Fail-Closed Gates** and Slim ORT operator auditing; publishing to `BAAS_resource` and updating `resources.lock.json` always require explicit human approval.
+</Callout>
+
+---
+
+## 1. Dual-Track Model Matrix & Two-Round Funnel
+
+BAAS combat frames combine standard foreground chibis (`~82×123 px`), distant raid chibis (`25–35 × 36–50 px`), fine-grained alternate costumes (e.g., `Ui` vs `Ui (Swimsuit)`), and ultra-thin HP bar anchors (`#12 stu_h_bar`, `45–74 × 5–10 px`), while targeting **Windows CPU 4T (primary mass-market runtime on Slim ORT `1.32.0-slim1`)**, **CUDA / TensorRT**, and downstream **INT8 quantization**.
+
+Model selection optimizes the 3D Pareto frontier of **accuracy & hard-case recall × on-device latency × quantization resilience & Slim ORT cost**, executed in a two-round funnel:
+
+| Track | Round 1 (Launch Directly) | Round 2 (Add Based on Round 1 Gaps) | Role, Constraints & Evaluation Focus |
+| --- | --- | --- | --- |
+| **Track A: Production Fine-Grained**<br />(`640×384`, specific students + conditional `#12 stu_h_bar`) | **`YOLO26n`**, **`YOLO26s`** (native `end2end=True`)<br />+ **`YOLO11s`** (stacked-bar / dense-overlap control) | **`YOLO26n-p2`**, **`YOLO26s-p2`**<br />(only if distant HP bar or `25×36 px` chibi recall/edge precision lags) | • `YOLO26n/s` removes DFL (`reg_max=1`), favoring CPU decode and INT8 quantization.<br />• `YOLO11s` (one-to-many + `GROUP_NMS`) directly benchmarks whether `YOLO26` (one-to-one NMS-free) drops adjacent targets on **tightly stacked HP bars (`dx=4–18 px, dy=5–7 px`) and crowded frontline overlaps**.<br />• Export the exact same Round 1 checkpoint to both `640×640` and `640×384` ONNX for zero-extra-training A/B resolution proof.<br />• If `YOLO26` wins, upgrade `BAAS_yolo.cpp` with 6-column decoding and rescan `required_operators.config`. |
+| **Track B: Annotator `person detect`**<br />(`0: student` [+ conditional `1: stu_h_bar`], offline pre-labeling only) | **`YOLO26m`** + **`YOLO26m-p2`** | **`YOLO12m`**, **`RT-DETR-l`**<br />(dense occlusion / maximum recall);<br />temporary extreme cold-start **`YOLOE-26m` Visual Prompt** | • Follows [BAAS YOLO Dataset Rules §8](./yolo-dataset-rules): offline-only for `YoloModelManager` `tier_b`, never shipped to end users, unconstrained by CPU latency.<br />• Uses **strong HSV / grayscale / channel-shuffle appearance desensitization** and is accepted via **Unseen-Student Holdout** recall & box IoU.<br />• `RT-DETR-l` trains at square `imgsz=640` with `AdamW` (`lr0=1e-4`), using intra-node 2-GPU DDP if needed.<br />• **`YOLOE-26m` Visual Prompt** (`YOLOEVPDetectPredictor`) is zero-training visual-prompt inference—**excluded from Slurm supervised training queues** and benchmarked offline on the same Unseen Holdout until superseded by `YOLO26m`. |
+
+- **Excluded from production edge track**: `m / l / x` scales (reserved for offline pre-labeling or future `distill_model` knowledge distillation teachers), `YOLO12` (CPU Area-Attention overhead), and `RT-DETR` (excessive CPU latency and Slim ORT operator bloat).
+
+---
+
+## 2. Input/Output Contract & `640×384` Rectangular Optimization
+
+### 2.1 Tensor & Metadata Contract
+
+| Contract Item | `YOLOv8 / YOLO11` (Drop-In Compatible) | `YOLO26` (`end2end=True`, Next-Gen Candidate) | `BAAS_Cpp` / Annotator Compatibility |
+| --- | --- | --- | --- |
+| **Input Tensor** | `[1, 3, H, W]`, RGB, `[0, 1]` normalized, `FP32` (optional `FP16` on CUDA) | Same (static rectangular target `[1, 3, 384, 640]`) | `BAAS_yolo.cpp` must be extended from square `640×640` to explicit `(H=384, W=640)` |
+| **Output Tensor** | `[1, 4 + nc, N]` (`N = 8400` at `640×640`; `N = 5040` at `640×384`), followed by `GROUP_NMS` / `WHOLE_NMS` | `[1, max_det, 6]` (`x1, y1, x2, y2, conf, cls`, NMS-free) | `YoloModelManager` already supports both heads; `BAAS_yolo.cpp` currently parses `[1, 4 + nc, N]` only and requires a 6-column decoder + Slim ORT rescan (`TopK`, etc.) before shipping `YOLO26` |
+| **Class Schema (`data.yaml`)** | Compact `0..K-1` canonical English names (SchaleDB `en_name`) | Same, plus embedded ONNX `custom_metadata_map["names"]` | Must preserve line-order compatibility with `BAAS_Yolo_v8::_init_yaml()` and `tools/auto_fight_workflow/generate_resources.py` `classes_from_yaml()` |
+
+### 2.2 Why `640×384` (16:9 Rectangular Input)?
+
+All lossless BAAS battle captures are **`1280×720` (16:9)**. Scaling width to `640` yields an active game canvas of **`640×360`**:
+
+| Input Geometry | Active Game Canvas | Dead Padding | Active Pixel Ratio | P3–P5 Anchor Count | Compute & Latency vs `640×640` |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Legacy **`640×640`** | `640×360` | Bottom `280 px` | `56.25%` (**`43.75%` wasted**) | `8,400` | Baseline (`1.00×`) |
+| Target **`640×384`** (`384 = 12×32`) | **`640×360` (identical)** | `24 px` total | **`93.75%`** (only `6.25%`) | **`5,040` (`-40%`)** | **`~38%–40%` reduction** in FLOPs and inference latency |
+
+### 2.3 Two Source-Verified Pitfalls (`ultralytics 8.4.135` & `BAAS_yolo.cpp`)
+
+1. **Ultralytics Training vs Export Semantics** (verified in `ultralytics/engine/trainer.py` & `data/dataset.py`):
+   - `mode=train` accepts only a 1D scalar `imgsz=640`, not `[384, 640]`.
+   - Enabling `rect=True` during training **disables `mosaic`/`mixup`/`cutmix`** and is **incompatible with Multi-GPU DDP** (`trainer.py` forcibly resets `rect=False`).
+   - `mode=val` defaults to `rect=True` (`384×640` on 16:9 images), and `mode=export` natively exports static **`imgsz=[384, 640]`** ONNX graphs.
+   - **Standard Recipe**: Train with `imgsz=640, rect=False` (full Mosaic + DDP compatible) → `close_mosaic` convergence (optionally followed by a short single-GPU low-LR `rect=True, mosaic=0.0` 10–15 ep domain alignment fine-tune) → export static `imgsz=[384, 640]` ONNX.
+2. **1:1 Preprocessing Geometry Alignment**:
+   - Legacy `BAAS_yolo.cpp` uses **top-left `(0, 0)` zero-padding (`0`)**, whereas Ultralytics uses **centered `114` grey LetterBox** (`pad_y = 12 px` on `640×384`, equivalent to **`24 px` vertical drift** at `1280×720`).
+   - Evaluation scripts (`BAAS_Cpp/tools/quantization/evaluators.py`) and upgraded `BAAS_yolo.cpp` must lock one unified preprocessing geometry verified by **G3 Export Parity**.
+3. **A/B Adoption Rule**: Export the same Round 1 checkpoint to `640×640` vs `640×384` (plus optional `rect` fine-tune) and benchmark on the frozen Golden Eval Set—adopt `640×384` across the board if accuracy/distant-recall drop is **`≤ 0.3%`** with **`≥ 30%`** CPU 4T speedup.
+
+---
+
+## 3. Stage 0: ModelScope Download, Automated Loader Audit & Visual Archive
+
+Before launching GPU jobs, execute an isolated **Stage 0 (CPU Partition)** audit job. Stage 0 performs **automated integrity checks** (failing closed on corrupt images, invalid boxes, or split leakage) and **automatically generates and archives all 4 sampled visualization sheets for post-hoc / on-demand inspection**—**no manual sign-off pause is required**; once Stage 0 exits cleanly, Slurm automatically triggers downstream GPU jobs via `--dependency=afterok`.
+
+### 3.1 Immutable ModelScope Pull & Dual-Track Export
+
+1. **Pin Exact Commit / Tag**: Pull from the authoritative SSOT **ModelScope `Pur1fy/BAAS-Dataset`** (domestic direct HTTPS without local proxies, reusing `ms_sync.py`), recording the exact **commit SHA or release tag** in `run.yaml` (never mutable `master`) and verifying every `labels.pb` SHA-256 against `manifest.parquet`.
+2. **Dual-Track Compact Export & Holdout Isolation**:
+   - **Track A (Fine-Grained)**: Export via `export_yolo_split.py --only-verified --min-boxes 50 --excluded-box-policy drop_frame --val-ratio 0.15` to produce compact `0..K-1` `data.yaml` + `export_manifest.json` (see [BAAS YOLO Dataset Rules §3–§4](./yolo-dataset-rules)).
+   - **Track B (Coarse `student`)**: Derive from the same `.mcap + labels.pb` SSOT per [BAAS YOLO Dataset Rules §8](./yolo-dataset-rules)—merge all SchaleDB students at zero tail threshold into `0: student`, add `1: stu_h_bar` only when `frames_missing_hp_bars_with_chars == 0`, strip Boss/T.S./mechanic boxes while keeping frames as true negatives, **never** run naive `single_cls=True`, and reject partially labeled frames.
+   - **Frozen Holdouts**: Carve out session-isolated **Golden Eval Set** (Track A) and **Unseen-Student Holdout** (Track B, strictly unseen characters) that never enter training or early stopping.
+3. **Cluster Storage Packaging**: Tar the exported dataset into an immutable `dataset_<sha>_<track>.tar` on shared storage; each Slurm job unpacks into node-local `$SLURM_TMPDIR` (or uses `cache=ram` when node RAM permits) to prevent small-file NFS/Lustre IOPS collapse.
+
+### 3.2 Mandatory Stage 0 Audit Artifacts (`stage0_data_audit/`)
+
+| Artifact | Verification Criteria |
+| --- | --- |
+| `data_integrity_report.json` | 100% lossless image decode, exact `1280×720` resolution, finite normalized coordinates in `[0, 1]`, **zero** cross-session/adjacent-frame leakage between train/val/golden, verified `export_manifest.json` SHA-256 |
+| `01_raw_gt_grid.png` | Stratified raw image + GT box montage (near-field, distant raids, alternate costumes, crowded overlaps, Boss frames) verifying tight body bounds excluding HP bars and long gun barrels |
+| `02_negatives_and_extremes.png` | Sampled `0`-box pure negatives (2D EX cut-ins), smoke-occluded bar-only frames, and smallest/largest box extreme Top-N inspection to catch false-negative contamination or stray micro-boxes |
+| `03_dataloader_aug_batch.png` | Actual augmented DataLoader training batches (denormalized back to RGB) proving Mosaic, scale, EX dimming, micro-dropout, and Track B color-desensitization stay tightly aligned with transformed GT boxes |
+| `04_class_and_box_stats.png` | Per-class box/frame count histograms, pixel width/height scatter plot (verifying distant `25×36 px` and `stu_h_bar` `45–74 × 5–10 px` coverage), and spatial center heatmap |
+
+---
+
+## 4. 2.5D Combat Dual-Track Data Augmentation Recipes
+
+Tailored to Blue Archive's fixed 2.5D camera, `3×` camera zoom span, EX bullet-time darkening (`V ≈ 90–95`), and costume-sharing characters—and verified against local `ultralytics 8.4.135` source (`augment.py`):
+
+### 4.1 Five Augmentation Invariants
+
+1. **No Vertical Flips or Rotation**: Force `flipud=0.0`, `degrees=0.0`, `shear=0.0`, `perspective=0.0`. Battle cameras never invert or tilt; even `5°` rotation inflates a `60×6 px` horizontal `stu_h_bar` axis-aligned GT box to `~11 px` tall, breaking stacked-bar `GROUP_NMS`.
+2. **Disable `cutmix` (`cutmix=0.0`)**: Hard rectangular crops slice thin HP bars and character bodies into invalid partial boxes.
+3. **Explicit `scale=(min, max)` Floor**: `ultralytics 8.4.135` `RandomPerspective` supports explicit `(min, max)` tuples. Default `scale=0.5` crushes distant chibis (`25×36 px`) and `6 px` HP bars into sub-pixel noise; keep lower bound `≥ 0.55–0.60` for body-only runs and **`≥ 0.75` whenever `#12 stu_h_bar` is included**.
+4. **Avoid Two Silent No-Op Parameters in Detection**: In `ultralytics 8.4.135`, `erasing` applies only to classification (`classify_transforms`) and `copy_paste` applies only to `segment`/`obb` (requires polygon masks). Inject darkening, blur, micro-occlusion, and grayscale/channel-shuffle through Ultralytics' native **`augmentations=[...]` (Albumentations)** hook.
+5. **Use Multiplicative Dimming for EX Bullet-Time Screens**: `A.RandomBrightnessContrast` defaults to additive shifts (`brightness_by_max=True`), crushing shadowed characters to pure black `0`. Always use **multiplicative brightness** (`A.ColorJitter(brightness=(0.42, 1.15), ...)` or `brightness_by_max=False`) to faithfully replicate Unity's `V ≈ 90–95` screen overlay.
+
+### 4.2 Dual-Track Hyperparameter Matrix (`run.yaml`)
+
+| Parameter | Track A: Production Fine-Grained<br />(Body-Only / With HP Bar) | Track B: Annotator `student` Locator<br />(Student-Only / With HP Bar) | Engineering Rationale |
+| --- | --- | --- | --- |
+| `mosaic` | `1.0` | `1.0` | Breaks fixed 6-student raid co-occurrence shortcuts and boosts multi-target density |
+| `close_mosaic` | `15` (`15–20` for 100–150 ep) | `15–20` | Restores true 16:9 full-frame layout for final convergence |
+| `mixup` | `0.0` (`0.05` in Round 2 if severely overfitting) | `0.10` | Avoids ghosting alt-costume boundaries on Track A; mimics translucent particle overlays on Track B |
+| `cutmix` | `0.0` | `0.0` | Prevents slicing full-width HP bars and sprites |
+| `fliplr` / `flipud` | `0.5` / `0.0` | `0.5` / `0.0` | Valid horizontal symmetry for sprites & full HP bar frames; never invert vertically |
+| `degrees / shear / perspective` | `0.0 / 0.0 / 0.0` | `0.0 / 0.0 / 0.0` | Fixed 2.5D camera; preserves ultra-thin horizontal HP bar box height |
+| `translate` | `0.10` | `0.15` | Covers horizontal wave scrolling and camera pan |
+| `scale` | Body-only `(0.60, 1.35)`<br />With HP bar **`(0.75, 1.25)`** | Student-only `(0.55, 1.40)`<br />With HP bar **`(0.75, 1.25)`** | Bridges near-field to distant raid zoom while preventing sub-pixel collapse |
+| `hsv_h` (Hue) | **`0.008`** (strictly narrow) | **`0.20 ~ 0.30`** (strong rotation) | Preserves hair/costume identity on Track A; destroys color memorization on Track B |
+| `hsv_s` / `hsv_v` | `0.40` / `0.45` | `0.70` / `0.55` | Handles explosion glare washout and luminance shifts |
+| `bgr` (Channel Swap) | **`0.0`** | **`0.15`** | Further breaks red/blue palette reliance on Track B |
+| `cls_pw` (Imbalance Power) | Round 1 `0.0`; Round 2 `0.25–0.35` if tail lags | `0.0` (`0.2` if HP-bar imbalance appears) | Mitigates 50-box tail classes being drowned out by 400+ box meta units |
+
+### 4.3 Custom Albumentations Pipelines (`augmentations=[...]`)
+
+```python
+import albumentations as A
+
+# Track A: Production Fine-Grained (hue-safe + multiplicative EX dim + light blur + <=20px micro-occlusion)
+track_a_albu = [
+    A.ColorJitter(brightness=(0.42, 1.15), contrast=(0.82, 1.18), saturation=(0.75, 1.20), hue=0.0, p=0.30),
+    A.RandomGamma(gamma_limit=(75, 150), p=0.15),
+    A.OneOf([
+        A.MotionBlur(blur_limit=(3, 5), p=1.0),
+        A.GaussianBlur(blur_limit=(3, 5), p=1.0),
+    ], p=0.08),
+    # Cap hole size <=20px (Buff icons / sparks) so distant chibis and HP bars are never 100% erased
+    A.CoarseDropout(
+        num_holes_range=(1, 3),
+        hole_height_range=(8, 20),
+        hole_width_range=(8, 20),
+        fill=114,
+        p=0.15,
+    ),
+]
+
+# Track B: Offline Coarse `student` Locator (strong appearance desensitization)
+track_b_albu = [
+    A.ColorJitter(brightness=(0.40, 1.20), contrast=(0.75, 1.25), saturation=(0.50, 1.50), hue=0.25, p=0.35),
+    A.RandomGamma(gamma_limit=(70, 160), p=0.20),
+    A.ToGray(p=0.15),
+    A.ChannelShuffle(p=0.15),
+    A.OneOf([
+        A.MotionBlur(blur_limit=(3, 5), p=1.0),
+        A.GaussianBlur(blur_limit=(3, 5), p=1.0),
+    ], p=0.10),
+    A.CoarseDropout(
+        num_holes_range=(1, 4),
+        hole_height_range=(8, 24),
+        hole_width_range=(8, 24),
+        fill=114,
+        p=0.20,
+    ),
+]
+```
+
+- **Online Augmentation vs Offline Procedural Synthesis**: When joint `#12 stu_h_bar` training is enabled, multi-state health bars (white shields, grey empty slots, boss max-HP erosion, icon cut-throughs) and unboxed hard-negative bars (`~92 px` Toramaru T.S. tank bars, lantern bars) are injected offline at Stage 0 by the procedural synthesizer ([BAAS YOLO Dataset Rules §7](./yolo-dataset-rules)). If Round 1 reveals sub-stride-8 box drift on distant chibis or HP bars, ablate **`0.5 CIoU + 0.5 NWD`** regression loss in Round 2 (zero new ONNX ops, 100% Slim ORT compatible).
+
+---
+
+## 5. Slurm Orchestration, Multi-GPU Scaling & Immutable Run Archive
+
+### 5.1 Five-Stage Slurm DAG Pipeline
+
+```mermaid
+flowchart TD
+  S0["Stage 0 · CPU Partition<br/>Pinned ModelScope Pull → Dual-Track Export → Auto Integrity Check + Archive 4 Visual Sheets → Read-Only .tar"]
+  S1["Stage 1 · 1-GPU Short Job<br/>Smoke Run (YOLO26n / YOLO11s)<br/>Verify Train + Loss Audit + 640×384 Export + G3 Parity"]
+  S2["Stage 2 · GPU Job Array (--array=0-N%K)<br/>Round 1 Parallel Architecture Sweep (1 GPU/Job)<br/>• Track A: YOLO26n / YOLO26s / YOLO11s (+ 640/384 A/B)<br/>• Track B: YOLO26m / YOLO26m-p2"]
+  S3["Stage 3 · GPU Round 2 Targeted Tuning<br/>• Track A R2: YOLO26n/s-p2, 0.5 CIoU+0.5 NWD, rect fine-tune, cls_pw<br/>• Track B R2: YOLO12m / RT-DETR-l (2-GPU DDP)"]
+  S4["Stage 4 · CPU Primary + On-Demand GPU<br/>ONNX Static Export → 6-Method Quantization + Sensitivity Recovery (GPU QAT if needed)<br/>→ Slim ORT Ops Delta Probe → Master Comparison Report"]
+
+  S0 -->|"--dependency=afterok (no manual sign-off block)"| S1
+  S1 -->|"--dependency=afterok"| S2
+  S2 -->|"Triggered by Round 1 Gaps"| S3
+  S2 -->|"--dependency=afterok"| S4
+  S3 -->|"--dependency=afterok"| S4
+```
+
+### 5.2 Multi-GPU Allocation Rules
+
+| Scenario | Recommended Strategy | Rationale |
+| --- | --- | --- |
+| **Lightweight `n / s` models & `< 30k` frames** | **1 GPU/Job × Job Array (`--gres=gpu:1 --array=0-N%K`)** | Near-linear `4×` cluster throughput across 4 GPUs, zero NCCL sync overhead, avoids small-dataset large-batch generalization drop, compatible with single-GPU `rect=True`, and `%K` protects cluster Fairshare |
+| **Larger `m / RT-DETR-l` models or `> 30k–50k` frames** | **Intra-node Multi-GPU DDP (`--nodes=1 --gres=gpu:2~4`)** | Keep GPUs on one node (NVLink/PCIe), enforce `rect=False`, and scale global batch & LR cleanly |
+| **Sustaining `> 85%` GPU Utilization** | `$SLURM_TMPDIR` local NVMe / `cache=ram` + `amp=True` + `6–10` CPU cores/GPU | Prevents NFS/Lustre small-file DataLoader starvation (`workers=8`); auto-clean `$SLURM_TMPDIR` via `trap` |
+| **CPU / GPU Partition Isolation** | Submit Stage 0 & Stage 4 CPU ORT quantization/benchmarks strictly to **CPU partitions** | Reserve GPU nodes exclusively for training, QAT, and CUDA/TensorRT benchmarking |
+| **Graceful Preemption & Resume** | `#SBATCH --signal=B:USR1@120` + `--requeue` | Flush `last.pt` and `status.json` cleanly; resume strictly under the identical immutable `RunSpec` |
+
+### 5.3 Immutable Self-Describing Run Directory
+
+Each run (or Job Array task) writes to `runs/<run-id>/`:
+
+```text
+runs/<run-id>/
+├── run.yaml                  # Immutable RunSpec (dataset SHA, code SHA, model, resolved args, augs, seed, HW)
+├── status.json               # Current stage, Slurm JobID, failure diagnostics, resume pointer
+├── slurm_<jobid>_<tid>.log   # Slurm stdout/stderr + GPU utilization trace
+├── checkpoints/              # best.pt, last.pt
+├── metrics/                  # results.csv, loss_and_metrics_curves.png, training_health_diagnosis.json, val_error_gallery.png
+├── exports/                  # best_fp32_640x384.onnx, best_fp16_640x384.onnx, data.yaml, export_parity_report.json
+├── quantization/             # 6 quantization variants, calib manifest hash, sensitivity CSV/JSON, Slim ORT diff
+├── benchmarks/               # CPU 1T/4T & CUDA ORT/TRT latency + HardwareProfile
+└── candidate.json            # Emitted ONLY after all applicable G0–G5 gates pass
+```
+
+### 5.4 Reusable Slurm `sbatch` Template
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=baas-yolo-r1
+#SBATCH --partition=<GPU_PARTITION>        # e.g. gpu / a100 / rtx4090
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:1                       # 1 GPU/job for n/s; use gpu:2~4 for RT-DETR-l or >30k frames
+#SBATCH --cpus-per-task=8                  # 6~10 CPU cores per GPU for DataLoader
+#SBATCH --mem=32G
+#SBATCH --time=08:00:00
+#SBATCH --array=0-4%4                      # %4 caps concurrent GPUs to respect QOS / Fairshare
+#SBATCH --signal=B:USR1@120                # 120s preemption warning for graceful checkpointing
+#SBATCH --requeue
+#SBATCH --output=logs/%x_%A_%a.out
+#SBATCH --error=logs/%x_%A_%a.err
+
+set -euo pipefail
+
+RUN_SPECS=(
+  "configs/r1_trackA_yolo26n_640x384.yaml"
+  "configs/r1_trackA_yolo26s_640x384.yaml"
+  "configs/r1_trackA_yolo11s_640x384.yaml"
+  "configs/r1_trackB_yolo26m_student.yaml"
+  "configs/r1_trackB_yolo26m_p2_student.yaml"
+)
+SPEC="${RUN_SPECS[$SLURM_ARRAY_TASK_ID]}"
+
+LOCAL_DATA="${SLURM_TMPDIR:-/tmp/baas_${SLURM_JOB_ID}_${SLURM_ARRAY_TASK_ID}}/dataset"
+mkdir -p "$LOCAL_DATA"
+cleanup() { rm -rf "$LOCAL_DATA"; }
+trap cleanup EXIT
+
+tar -xf "<SHARED_STORAGE>/snapshots/<DATASET_TAR>" -C "$LOCAL_DATA"
+
+TRAIN_PID=""
+on_preempt() {
+  echo "[slurm] Caught USR1 preemption signal; requesting graceful checkpoint save..."
+  [[ -n "$TRAIN_PID" ]] && kill -TERM "$TRAIN_PID" 2>/dev/null || true
+  wait "$TRAIN_PID" 2>/dev/null || true
+  exit 0
+}
+trap on_preempt USR1
+
+<PYTHON_CMD> <TRAIN_ENTRY.py> \
+  --run-spec "$SPEC" \
+  --local-data-root "$LOCAL_DATA" \
+  --slurm-job-id "${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}" &
+TRAIN_PID=$!
+wait "$TRAIN_PID"
+```
+
+---
+
+## 6. Multi-Method Quantization Comparison & Slim ORT Auditing
+
+Winning Track A candidates advance to **Stage 4**, reusing `BAAS_Cpp/tools/quantization/` (`quantizer.py`, `sensitivity.py`, `run_model_experiment.py`, `benchmark_and_aggregate.py`) over a zero-overlap real-combat calibration split (`calib` spanning near-field, distant raids, smoke, EX dim screens, and 2D EX cut-ins) and the frozen Golden Eval Set across **6 quantization methods**:
+
+| # | Method | Configuration & Scope | Key Trade-Offs & Target Hardware |
+| :---: | --- | --- | --- |
+| **1** | **FP32 Baseline** | `quant_pre_process` (BN folding) + opset ≥ 13 normalized graph | Accuracy & latency reference anchor |
+| **2** | **FP16** | `convert_float_to_float16(keep_io_types=True)` (FP32 graph I/O) | ~50% smaller, zero new scalar types; **primary CUDA / TensorRT / ARM64 tier**; also verifies x86 CPU penalty |
+| **3** | **Dynamic INT8** | Calibration-free weight quantization (CPU-safe `ConvInteger` fallback) | Zero-calibration baseline reference for Conv-heavy detectors |
+| **4** | **Static QDQ INT8 (6-Config Grid)** | `{MinMax, Entropy, Percentile 99.99}` × `{QUInt8, QInt8}`, **Compute-Only QDQ** (`Conv`/`MatMul`/`Gemm`/`ConvTranspose` only; keeps head `Sigmoid`/`Concat`/`Resize` in FP32) | Round-0 full-INT8 sweep to measure box-regression quantization sensitivity |
+| **5** | **Sensitivity-Guided Mixed Precision** | **Stage A** (`qdq_loss_debug` SQNR ranking) + **Stage B** (single-node FP32 attribution) → iteratively upgrade sensitive stem/head nodes to **`W8A16`** (`QInt16` act + `QInt8` weight) or **`FP32`**, logging `pareto_rounds.csv` | Finds minimum fallback ratio achieving accuracy gates + net CPU 4T speedup |
+| **6** | **QAT (GPU Fallback)** | Triggered only if methods 4–5 miss gates: 15–20 ep QAT fine-tuning on GPU (optionally paired with `distill_model`) | Protects distant small chibis and thin HP bar regression heads |
+| *(Add-on)* | **TensorRT FP16 / INT8** | Built locally on target CUDA GPU (cache key binds ONNX SHA, TRT/CUDA/driver versions, static shape; **never** uploaded to `BAAS_resource`) | Benchmarked on the exact same `host-frame → boxes` end-to-end boundary as ORT CUDA |
+
+### Quantization Gates & Slim ORT Delta Probe
+
+- **Accuracy Gates** (aligned with `BAAS_Cpp/tools/quantization/model_registry.py` `YOLO_GATES`): relative to FP32, **`mAP@50` drop `≤ 0.5%`**, **`Precision` drop `≤ 0.5%`**, **`Recall` drop `≤ 0.5%`**, and **`worst_class_recall` drop `≤ 1.5%`**.
+- **Measured Speedup Requirement**: Variants that fail to achieve real wall-clock speedup on sequential zero-contention CPU `1T`/`4T` (`ORT_ENABLE_ALL`, `warmup=15, runs=60`) are rejected—never quantize for its own sake.
+- **Slim ORT Operator & Type Delta**: Run `deploy/conan/scripts/generate_ort_ops_config.py --probe-optimized` against every passing candidate to diff added ops (`TopK`, `QuantizeLinear`, `DequantizeLinear`, `QLinearConv`, etc.) and scalar types (`int8_t`, `int16_t`) versus `1.32.0-slim1` (`required_operators.config`), quantifying cross-platform binary impact before triggering `.github/workflows/build_slim_onnxruntime.yaml`.
+
+---
+
+## 7. Loss Diagnostics, Decision Outputs & G0–G5 Release Gates
+
+### 7.1 Automated Loss Curve Health Diagnostics
+
+Each run emits `metrics/loss_and_metrics_curves.png` (`train`/`val` `box_loss`, `cls_loss`, `dfl_loss`, LR, `mAP@50`, `mAP@50-95`, `P`, `R`), `training_health_diagnosis.json`, and `val_error_gallery.png` (Top-20 FP/FN/alt-costume confusions). Note that on **`YOLO26` (`reg_max=1`), `dfl_loss` represents L1 box distance loss**—always evaluate curve shape within each model family rather than comparing raw loss magnitudes across families.
+
+| Diagnosis Tag | Curve Signature | Root Cause & Remediation |
+| --- | --- | --- |
+| **`HEALTHY`** | Smooth monotonic `train`/`val` loss drop; `val mAP` climbs cleanly after `close_mosaic` and plateaus | Cleared for export and quantization |
+| **`OVERFIT`** | `train_loss` keeps falling while `val_loss` (especially `cls_loss`) turns upward or train-val gap widens | Check session-level split diversity, expand stages, adjust `weight_decay`/augmentation, or pick earlier best checkpoint |
+| **`UNDERFIT`** | Flat/high `train_loss` and persistently low `mAP` | Verify LR/optimizer, pretrained weight loading, and re-inspect Stage 0 `03_dataloader_aug_batch.png` for label alignment bugs |
+| **`UNSTABLE`** | `NaN`/`Inf`, gradient spikes, or sawtooth `val mAP` oscillation | Check corrupt images/degenerate tiny boxes, test `bf16`/`fp32` AMP stability, confirm rare tail classes were filtered (`min_boxes`) |
+| **`DATA_LEAK_SUSPECT`** | `val_mAP@50 > 0.98` within first 5–10 epochs while Golden Eval lags sharply | Audit train/val for 30 FPS same-session adjacent-frame leakage |
+| **`CLOSE_MOSAIC_DROP`** | Sudden `val_loss` jump or `mAP` drop when Mosaic turns off | Inspect `scale` floor, LetterBox geometry, or high LR during final epochs |
+
+### 7.2 Six Core Decision Questions ↔ Required Pipeline Outputs
+
+| Core Decision Question | Mandatory Output Artifacts | Decision Rule |
+| --- | --- | --- |
+| **1. Is the dataset clean and loader bug-free?** | `stage0_data_audit/`: `data_integrity_report.json` + 4 visual sheets (`01`–`04`) | Automated zero-corrupt / zero-leakage check passes to auto-launch training; all 4 visual sheets archived for on-demand review |
+| **2. Are training dynamics and loss curves healthy?** | `metrics/loss_and_metrics_curves.png`, `training_health_diagnosis.json`, `val_error_gallery.png` | `HEALTHY` verdict, zero NaN/overfit spike, no systematic dirty labels in Top-20 errors |
+| **3. Which architecture & scale wins accuracy vs speed?** | `summary/model_comparison.md` + `pareto_acc_vs_latency.png` (incl. **Stacked/Dense overlap slice**, distant chibi recall, worst Top-5 classes, alt confusion, smoke FP rate, CPU 1T/4T & CUDA latency) | Select CPU default and GPU high-accuracy tiers on Pareto frontier; decide whether Round 2 `-p2` is justified |
+| **4. Should input switch from `640×640` to `640×384`?** | `summary/rect_640x384_ab_report.md` + `exports/export_parity_report.json` | Switch when accuracy/distant-recall drop `≤ 0.3%`, CPU 4T speedup `≥ 30%`, and G3 Parity passes |
+| **5. Is the offline `student` locator reliable for unseen units?** | `coarse_student/unseen_eval_report.md` + `unseen_pred_gallery.png` | **Unseen-Student Holdout** `Recall@0.5/0.75` and mean IoU beat fine-grained low-threshold fallback with low Boss/T.S. FP rate; decide Round 2 `YOLO12m`/`RT-DETR-l` |
+| **6. Which quantization method wins & what is the Slim ORT cost?** | `quantization/<model>/final_report.md` + `pareto_rounds.csv` + `slim_ort_ops_delta.txt` | Pick variant clearing all accuracy gates with real measured speedup and acceptable Slim ORT binary delta |
+
+### 7.3 G0–G5 Fail-Closed Gates & Human Release Approval
+
+- **G0 Lineage**: Complete dataset SHA, code SHA (+ dirty source digest), base checkpoint SHA, resolved `run.yaml`, environment profile, and artifact SHA-256 hashes.
+- **G1 Dataset**: Stage 0 automated integrity audit passes (zero corrupt frames, zero split leakage, contamination guards satisfied) and all 4 sampled visual audit sheets are generated and archived (non-blocking—no mandatory manual sign-off pause).
+- **G2 Baseline Accuracy**: FP32 baseline passes overall and per-class thresholds frozen in `RunSpec` with healthy loss curves.
+- **G3 Export Parity**: PyTorch vs ONNX numerical, coordinate, and metric parity pass on the fixed regression set (`640×384` LetterBox 1:1 verified).
+- **G4 Quantized Quality**: Traceable calibration split, `mAP@50 ≤ 0.5%`, `P/R ≤ 0.5%`, `worst_class_recall ≤ 1.5%`, and Slim ORT delta audited.
+- **G5 Runtime Performance**: Target hardware profiles (Win CPU 1T/4T, Win CUDA, Linux/macOS/Android) pass end-to-end mean/P50/P95/P99 latency and memory thresholds without silent fallback.
+- **Human Release Gate**: Passing G0–G5 produces only `candidate.json` (`Local Candidate`). Publishing multi-asset Draft Releases to `BAAS_resource`, verifying remote hashes, publishing, and bumping `BAAS_Cpp/resources.lock.json` + regenerating `WorkflowResources.cpp` always require explicit maintainer approval.

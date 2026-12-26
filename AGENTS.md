@@ -19,13 +19,28 @@
   - `backend-development.mdx` / `cli-service.mdx`（Python 后端结构与服务启动）
   - `client-architecture.mdx` / `client-api.mdx`（客户端传输选择、恢复机制与原生宿主 API）
   - `auto-fight-dev.mdx` / `cpp-architecture.mdx` / `updater-internals.mdx`
+  - `battle-recorder.mdx` / `yolo-dataset-rules.mdx`（**必读（数据集与标注工作台）**：ModelScope `Pur1fy/BAAS-Dataset` 真源、分布式 `labels.pb` 按类名收敛、紧凑 `0..K-1` YOLO 导出、`drop_frame` 防假阴性污染与 `HUMAN_VERIFIED` 写保护规范）
+  - `yolo-training.mdx`（**必读（YOLO 模型训练、Slurm 编排与量化评估）**：双轨模型两轮矩阵、`640×384` 输入优化与几何对齐、ModelScope Stage 0 自动校验与抽样可视化留档、2.5D 双轨数据增强、Slurm 多卡调度、6 种量化方式对比、Loss 诊断与 G0–G5 发布门禁）
 - **四通道通信硬红线**：除 `backend-service.mdx` 规定的辅助接口（`/health`、`/auth/*`、本机诊断）外，前端业务调用（包括 `BAAS Raid` 本地轴库增删改查、任务触发与事件订阅）必须走统一业务通道（经 `WebsocketStore.trigger` / `provider` / `sync` / `remote` 复用 WS 加密流、本机 Pipe 与共享内存），**不得另行耦合旁路 REST 业务接口**；修改任一端协议时须同步核对另一端与 Android `bootstrap.py` overlay。
 
 ## 自动战斗前端开发归属
 
 - `baas-auto-fight-webui` 的后续功能统一在本仓 `pur1fy_dev` 开发线推进，工作台代码位于 `src/features/auto-fight/`（**BAAS Raid**）。独立 WebUI 仓保留已有实现供迁移参考，不再作为后续功能的默认开发目标；迁移范围以实际代码为准，不把开发归属调整写成全部功能已迁移。
 - `BAAS_Cpp`（**cpp自动战斗**）仍是轴解析、校验、WASM/`--mcp` 与运行时语义的唯一权威；`GO_BAAS` 仍负责产品 API、账号、持久化、工作流生命周期与分发。前端消费版本化 API 和精确锁定的 C++ 契约，不另建语义校验器。
-- 新开发遵循本仓技术栈、组件与主题约定，不直接套用旧 WebUI 的 Next.js / Primer 专属规则。相关文档在 `docs/content/docs/{zh,en}/reference/auto-fight-dev.mdx` 同步维护。
+- 新开发遵循本仓技术栈、组件与主题约定，不直接套用旧 WebUI 的 Next.js / Primer 专属规则。相关文档在 `docs/content/docs/{zh,en}/reference/auto-fight-dev.mdx`、`yolo-dataset-rules.mdx` 与 `yolo-training.mdx` 同步维护。
+- **战斗数据集标注与 YOLO 导出规范（`src/features/auto-fight/annotation/`）**：
+  - 标注工作台仅通过本机回环伴生服务（`127.0.0.1:8765`，独立于 `BAAS Python 后端` 四通道与 `src-tauri/`）读写 `Pur1fy/BAAS-Dataset@master` 数据集，完整契约以 `docs/content/docs/{zh,en}/reference/yolo-dataset-rules.mdx` 为准。
+  - **分布式词表与存储不删类**：学生类名必须采用 SchaleDB `en_name`；`yolo_classes.yaml` 中 `0..16` 永久冻结、新类仅尾部追加；允许不同离线 `labels.pb` 的 `17+` 尾部 `yolo_class_names` 顺序不同，打开/同步/推送时按类名自动追加并重映射 `yolo_cls[]`。
+  - **紧凑导出与人机写保护**：导出 YOLO 训练集（默认 `min_boxes = 50`、`only_verified = true`）必须过滤 `0` 框及低频长尾类并重排为紧凑 `0..K-1` ID，默认开启 `excluded_box_policy = "drop_frame"` 整帧剔除含被过滤稀有框的画面（严禁退化为假阴性背景，同时完整保留真实 `0` 框 EX 负样本）；AI Agent 严禁静默覆盖或自行升格 `HUMAN_VERIFIED (2)` / `HUMAN_SKIP (3)` 帧（提案分流至 `ai_review.json`）。
+- **YOLO 模型训练、Slurm 编排与量化验收红线（权威全文见 `docs/content/docs/{zh,en}/reference/yolo-training.mdx`）**：
+  - **ModelScope 锁定与训前抽样可视化归档（Stage 0）**：一切训练必须锁定 **ModelScope `Pur1fy/BAAS-Dataset`** 精确 commit SHA / tag 并校验 `label_sha256`；任何 GPU 训练启动前必须在 CPU 节点通过自动化完整性校验（0 坏图、0 越界框、0 30 FPS 邻帧泄漏）并自动生成 4 张抽样可视化图（`01_raw_gt_grid.png`、`02_negatives_and_extremes.png`、`03_dataloader_aug_batch.png`、`04_class_and_box_stats.png`）归档供随时查阅（**不强制暂停等待人工签收**，自动化校验通过即可经 Slurm `--dependency=afterok` 自动拉起训练）。
+  - **双轨模型两轮矩阵与严禁混类**：
+    - **轨道 A（生产细粒度 `640×384`）**：第 1 轮直接开跑 **`YOLO26n` / `YOLO26s`（原生 `end2end=True`）+ `YOLO11s`（叠条/密集重叠对照）**，并做同权重 `640×640` vs `640×384` A/B 验证；第 2 轮仅当远景血条或 `25×36 px` 小人召回/边缘不足时加测 **`YOLO26n-p2` / `YOLO26s-p2`**（外加 `0.5 CIoU + 0.5 NWD` 消融）。
+    - **轨道 B（离线标注器 `person detect`：`0: student [+ 1: stu_h_bar]`）**：严格遵循双轨解耦（绝不混入生产词表与 `BAAS_Cpp/resources.lock.json`，绝不对原始词表无脑 `single_cls=True`）；第 1 轮开跑 **`YOLO26m` + `YOLO26m-p2`**，第 2 轮按短板加测 **`YOLO12m` / `RT-DETR-l`**（攻密集遮挡/最高召回）；极冷启动期临时试 **`YOLOE-26m` Visual Prompt**（零训练视觉提示推理，不进 Slurm 监督训练队列），均以 **Unseen-Student Holdout** 验收并仅离线反哺 `YoloModelManager` `tier_b`。
+  - **输入输出契约与 `640×384` 对齐**：`640×384` 保持 `640×360` 有效画面分辨率不变而砍掉 `43.75%` 死黑边（Anchor `8,400 → 5,040`，`-40%`）；训练遵守 `ultralytics 8.4.135` 约束（`train` 用 `imgsz=640, rect=False` 保 Mosaic 且兼容 DDP，禁止在 DDP 下开 `rect=True`，导出用 `imgsz=[384, 640]`）；`BAAS_yolo.cpp` 升级矩形与 6 列解码（`[1, max_det, 6]`）前必须在 G3 Parity 对齐居中 LetterBox 与左上角补黑的 12 px（原图 24 px）偏移，并同步重扫 Slim ORT 算子白名单。
+  - **2.5D 战斗双轨数据增强红线**：两轨均禁 `flipud` / `degrees` / `shear` / `perspective` / `cutmix`；`scale` 须用显式 `(min, max)` 元组守住下限（含血条不低于 `0.75`）；避开检测任务静默失效参数（`erasing` 仅分类、`copy_paste` 仅 seg/obb），暗屏压暗必须用**乘法亮度缩放**（`A.ColorJitter` 或 `brightness_by_max=False`，防暗部死黑）；**轨道 A 保色相**（`hsv_h=0.008`、`bgr=0.0`、`ToGray=0.0`、≤20 px 微遮挡），**轨道 B 强外观脱敏**（`hsv_h=0.20~0.30`、`bgr=0.15`、`ToGray=0.15`、`ChannelShuffle=0.15`、`mixup=0.10`）。
+  - **Slurm 多卡调度与不可变 Run**：`n/s` 轻量模型优先 **1 卡/作业 × Job Array（`--array=0-N%K`）** 水平并发而非小模型 DDP，仅 `m`/`RT-DETR-l` 或 `>3–5 万帧` 启用同节点多卡 DDP；数据打包只读 `.tar` 解压至 `$SLURM_TMPDIR` 或 `cache=ram` 杜绝 NFS IOPS 拥塞；Stage 0 与 Stage 4 CPU 量化/评测一律走 CPU 分区；配置 `--signal=B:USR1@120` + `--requeue` 优雅续训，每次 Run 写入不可变 `run.yaml` + `status.json`，严禁静默降 `batch`/`imgsz`/精度/后端。
+  - **Loss 诊断、多方式量化评测与 G0–G5 人工发版闸门**：每个 Run 必须输出 Loss 健康自动诊断（注明 `YOLO26` `dfl_loss` 实为 L1 距离损失）与错例图库；胜出候选复用 `BAAS_Cpp/tools/quantization/` 完整横向评测 **6 种量化方案**（FP32 / FP16 / Dynamic INT8 / Static QDQ 6 组 / Stage A+B 敏感层混合精度 `W8A16`/`FP32` / 按需 GPU QAT + CUDA TRT），验收红线为 `mAP@50 ≤ 0.5%`、`P/R ≤ 0.5%`、`worst_class_recall ≤ 1.5%`、实测净提速且附 Slim ORT 算子增量 diff；自动化止于本地 `candidate.json`，向 `BAAS_resource` 发版与更新 `resources.lock.json` 须经人工显式批准。
 
 ## 跨仓路线图（`roadmap/`）强制同步
 
