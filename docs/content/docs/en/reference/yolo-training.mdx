@@ -82,7 +82,7 @@ Before launching GPU jobs, execute an isolated **Stage 0 (CPU Partition)** audit
 | Artifact | Verification Criteria |
 | --- | --- |
 | `data_integrity_report.json` | 100% lossless image decode, exact `1280×720` resolution, finite normalized coordinates in `[0, 1]`, **zero** cross-session/adjacent-frame leakage between train/val/golden, verified `export_manifest.json` SHA-256 |
-| `01_raw_gt_grid.png` | Stratified raw image + GT box montage (near-field, distant raids, alternate costumes, crowded overlaps, Boss frames) verifying tight body bounds excluding HP bars and long gun barrels |
+| `01_raw_gt_grid.png` | Stratified raw image + GT box montage (near-field, distant raids, alternate costumes, crowded overlaps, Boss frames) verifying tight visible-silhouette body bounds (including visible halo, hair, torso/shoe soles, and visible held weapons and protruding gun barrels; strictly excluding HP bars (`stu_h_bar`), UI emoji/reload bubbles, damage numbers, ground shadows, muzzle/skill VFX, and adjacent teammates) |
 | `02_negatives_and_extremes.png` | Sampled `0`-box pure negatives (2D EX cut-ins), smoke-occluded bar-only frames, and smallest/largest box extreme Top-N inspection to catch false-negative contamination or stray micro-boxes |
 | `03_dataloader_aug_batch.png` | Actual augmented DataLoader training batches (denormalized back to RGB) proving Mosaic, scale, EX dimming, micro-dropout, and Track B color-desensitization stay tightly aligned with transformed GT boxes |
 | `04_class_and_box_stats.png` | Per-class box/frame count histograms, pixel width/height scatter plot (verifying distant `25×36 px` and `stu_h_bar` `45–74 × 5–10 px` coverage), and spatial center heatmap |
