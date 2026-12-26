@@ -3,7 +3,7 @@ title: 战斗数据录制器与 ROS 2 MCAP 工具链
 description: BAAS_Cpp 720p 无损定频录制器（baas_battle_collector）、零传递依赖 Conan 私有配方、ROS 2 MCAP + Protobuf3 格式与 Python/YOLO 消费指南。
 ---
 
-本页说明 `BAAS_Cpp` 中独立战斗数据录制与截图压测工具（`apps/tools/battle_recorder/`）的隔离构建方式、CLI 用法、输出数据契约与 Python 读取/YOLO 导出流程。关于底层 `ScreenshotFrame` / `FramePool` 帧池与四层架构约束，见[BAAS_Cpp 架构与执行上下文规范](./cpp-architecture)；关于识别区域与自动战斗开发，见[自动战斗与识别开发](./auto-fight-dev)。
+本页说明 `BAAS_Cpp` 中独立战斗数据录制与截图压测工具（`apps/tools/battle_recorder/`）的隔离构建方式、CLI 用法、输出数据契约与 Python 读取/YOLO 导出流程。关于分布式标注词表收敛、紧凑 `0..K-1` 训练集导出与稀有类假阴性防污染规范，**必读**[BAAS YOLO 数据集规则](./yolo-dataset-rules)；关于底层 `ScreenshotFrame` / `FramePool` 帧池与四层架构约束，见[BAAS_Cpp 架构与执行上下文规范](./cpp-architecture)；关于识别区域与自动战斗开发，见[自动战斗与识别开发](./auto-fight-dev)。
 
 <Callout type="info" title="工具链完全隔离，生产 BAAS_APP 零污染">
   录制工具仅在同时开启 Conan 选项 `use_battle_tools=True` 与 CMake 选项 `BUILD_BAAS_TOOLS=ON` 时引入 `baas-mcap` 与 `baas-protobuf`。默认桌面 `BAAS_APP`、OCR、Android 及常规 `ctest`（`conan-windows-msvc-release-baas`）不会下载、编译或链接任何 MCAP / Protobuf 依赖。
@@ -214,16 +214,172 @@ with McapBattleSample(sample_dir) as sample:
 ```
 
 > 若标注器 / 训练环境使用与 C++ `3.21.12` 不同大版本的 Python `protobuf`（例如 `5.x` / `6.x`），只需用目标 Python 环境的 `protoc` / `grpcio-tools` 重新编译同一份 `baas_battle_recording.proto` 生成 `_pb2.py` 即可——Protobuf3 二进制线格式跨版本 100% 互通。
+>
+> 除 YOLO 角色检测外，ModelScope `Pur1fy/BAAS-Dataset` 中独立存放于 **`cost_benchmark/samples/202602*_jp_cost_*_*f/`** 的 8 个日服费用评测 MCAP（共 3,456 帧，覆盖 `max_cost = 10.0..22.0` 与负费用 `Cost Over`，与 `battle_recordings/` 隔离）同样复用此 `McapBattleSample` / `McapDatasetTools` 零拷贝读取链路，配合 `cost_benchmark/max_cost_frames.parquet` 直接驱动 `CostUpdater` 回归测试与算法开发（详见[自动战斗与识别开发](./auto-fight-dev)）。
 
-### 2. 流式导出 Ultralytics YOLO 数据集
+### 2. 流式导出紧凑 Ultralytics YOLO 数据集
 
-标注完成后，使用 `export_yolo_split.py` 按「单样本尾部时间切分防泄漏 + `entity_id` 去重」将已标注关键帧从 `.mcap + labels.pb` 导出为标准 Ultralytics 目录（`images/{train,val}`、`labels/{train,val}`、`data.yaml`），原始真源始终只维护 `.mcap + labels.pb`：
+标注完成后，使用 `export_yolo_split.py`（或伴生服务 `POST /api/v1/export/yolo`、`baas-annotator export-yolo`）按「单样本尾部时间切分防泄漏 + `entity_id` 去重 + 频次过滤紧凑重排 `0..K-1`」将已标注关键帧从 `.mcap + labels.pb` 流式导出为临时 Ultralytics 目录（`images/{train,val}`、`labels/{train,val}`、`data.yaml`、`export_manifest.json`），原始真源始终只维护 `.mcap + labels.pb`（详见[BAAS YOLO 数据集规则](./yolo-dataset-rules)）：
+
+- **紧凑类别映射**：严禁把 `0` 框空类或极少样本长尾类写入训练 `data.yaml`；通过 `--min-boxes`（生产训练推荐 `50`）与 `--min-frames` 过滤后，将达标类别重映射为紧凑连续 ID `0..K-1`。
+- **防假阴性污染门禁**：默认 `--excluded-box-policy drop_frame` 会整帧跳过含有被过滤稀有类框的画面，防止可见未框角色小人污染背景负样本梯度；而原始标注即确认为 `0` 框的纯负样本（**仅限**全屏 2D EX 动画特写等既无角色身体又无学生血条的 `NO_HUD_ANIM` 帧）始终完整保留。
+- **浓烟重度遮挡与 `#12 · stu_h_bar` 血条锚点解耦**：严禁对 100% 被黑烟/爆炸遮蔽的角色身体框做血条插值回灌；浓烟战斗帧仅允许标注可见的 `#12 · stu_h_bar` 完整外框（`0` 个角色框，自动充当全角色黑烟硬负样本）或在未标血条批次标记为 `跳过本帧`（`HUMAN_SKIP = 3`），详见[BAAS YOLO 数据集规则](./yolo-dataset-rules)与[自动战斗与识别开发](./auto-fight-dev)。
 
 ```powershell
-$env:PYTHONPATH = "D:\github\BAAS_Cpp\apps\tools\battle_recorder\python;D:\github\BAAS_Cpp\build\conan-windows-msvc-release-tools\generated\battle_recorder"
-python D:\github\BAAS_Cpp\apps\tools\battle_recorder\python\export_yolo_split.py `
+uv run --project D:\github\BAAS_Cpp\apps\tools\battle_recorder\python `
+  python D:\github\BAAS_Cpp\apps\tools\battle_recorder\python\export_yolo_split.py `
   --samples-root D:\github\datasets\baas_autofight_v2\samples `
   --output-dir D:\tmp\yolo_export `
+  --min-boxes 50 `
+  --excluded-box-policy drop_frame `
   --val-ratio 0.15 `
-  --stride 1
+  --stride 1 `
+  --only-verified
 ```
+
+---
+
+## `baas-annotator` MCP 服务与 AI 高效协同标注实战指南
+
+战斗录制工具的 14 个 MCP 工具与标注台共享本机伴生服务。先预览脚本结果，再由人工核验整帧。标注口径见 [BAAS YOLO 数据集规则](./yolo-dataset-rules)。
+
+### 1. MCP 接入方式与双租约人机安全模型
+
+`baas-annotator` 同时支持 **Streamable HTTP**、**`stdio` 自动代理**与**确定性 CLI** 三种等价传输，共用同一 `McpToolDispatcher`：
+
+```powershell
+# 方式 A：启动本机回环伴生服务（同时承载 Tauri 前端 REST/SSE 与 Streamable HTTP MCP 端点）
+# HTTP MCP 地址：http://127.0.0.1:8765/mcp
+uv run --project <baas-cpp-root>/apps/tools/battle_recorder/python `
+  baas-annotator serve --battle-root <battle-root> --host 127.0.0.1 --port 8765
+
+# 方式 B：MCP 客户端 stdio 接入（若 127.0.0.1:8765 已在线则自动透明代理至伴生服务，与前端实时同步；否则离线直连并受 .annotator.lock 文件锁保护）
+uv run --project <baas-cpp-root>/apps/tools/battle_recorder/python `
+  baas-annotator mcp --battle-root <battle-root>
+
+# 方式 C：确定性 JSON CLI（退出码：0=成功, 1=IO/参数错误, 2=校验失败, 3=CAS/租约/人工真值保护冲突）
+uv run --project <baas-cpp-root>/apps/tools/battle_recorder/python `
+  baas-annotator overview --battle-root <battle-root>
+```
+
+<Callout type="warn" title="脚本只能提供候选">
+  保留「人工 UI 写模式」即可提交待审建议。切换至 AI MCP 租约前先保存手动编辑。直接写入的机器预标只允许为 `AUTO_PRELABEL (1)`。脚本不能批准提案，不能覆盖已核验或已跳过帧。不能用 QA 分数、模型置信度或旧的零框标记代替这次目视检查。
+</Callout>
+
+### 2. 双目标校准与人工核验
+
+1. 打开标注台的「双目标校准」。清单含 24 个校准帧、7 个回归帧和来自另外 6 段录像的 30 个盲测帧。先看无框原图，分别数出可辨学生和可见学生血条。盲测应在独立人工标注完成后才运行候选检测。缺少本地 MCAP 时先在数据集管理页拉取该录像。
+2. 点击「前往标注」。在 AI 辅助面板用「联合预标学生与血条」预览短区间。`joint_prelabel` 把已有框、可识别的主战学生和新增血条合成一个整帧建议。缺类、未分配候选、空结果和 HUD 过滤均需额外查漏。切换为 `stage_proposals` 才会暂存至 `ai_review.json`。帧号从 0 开始，范围含末帧。
+3. 选择提案或当前帧进入「整帧核验与像素精修」。对照整帧前后差异，逐框检查无损局部画面。蓝线标原框，虚线标估计，修订框另色显示。血条要求同一槽的上下边和左右端盖，身体参考局部轮廓。估计不确定时保留原框，手动核对或驳回。数值为原帧像素，右、下界不含在框内。
+4. 分别确认学生身份与身体框、血条与端点。原始提案仅允许在当前帧单独核验和采纳。核验凭据绑定提案、标签与待审版本，版本变化、同帧冲突、重复段扩展、已跳过帧及批量采纳均不放行。试用估计或手改坐标会重置确认。按界面提示复核并保存，冲突后回读两份数据。
+5. 回到「双目标校准」，对照已保存的框，核对两类后选择「确认为校准参考」。本机仅保存关联原图和标签的核验记录，`labels.pb` 仍为标签真源。原图、当前框或类别变化会使参考失效。盲测不参与调参。
+
+### 3. MCP 检查工具
+
+现有 10 个工具之外新增 4 个只读工具。`tools/list` 提供实际字段约束。
+
+| 工具 | 输入与用途 |
+| --- | --- |
+| `get_calibration_queue` | 无参数，也可运行 `baas-annotator calibration --battle-root <battle-root>`。返回分组、帧号、录像可用性与已确认状态。 |
+| `inspect_box_edges` | 传 `sample_id`、`frame_idx` 和 `box` 或 `box_idx`。可传 `reference_box`。默认返回原始放大图及叠框图两个 PNG 块，另有边界证据、原框坐标及建议坐标。 |
+| `audit_annotation_coverage` | 传 `sample_id` 和最多 100 个 `frame_indices`。分列身体与条数、未出现的主战角色、重叠及离群项。数量不等只作复查提示。 |
+| `validate_annotation_batch` | 传 `sample_id` 和 1–100 个 `replace_frame_boxes` 操作，显式 `expand_duplicate_run:false`。返回逐帧变动与风险。仅有当前人工校准记录的帧会返回两类各自的 `metrics`，包括按类一对一匹配、漏检、重复、像素偏差和 1 px 达标率。 |
+
+`run_auto_assist` 的 `joint_prelabel` 只允许预览或暂存，其他候选任务包括 `onnx_prelabel`、`vlm_ground_boxes`、`ground_hp_bars`、`track_boxes_4dof` 和 `detect_noncombat_spans`。仅追血条时显式传 `only_classes:["stu_h_bar"]`，不会因失跟清空帧。非战斗检测只提出建议。`qa_deterministic_scan` 只读扫描已存标签，不替换待审列表，也不验证尚未写入的预览。`manage_review_and_proposals` 向 AI 仅开放 `list` 和 `upsert_issues`。生产导出要求 `only_verified:true`，沿用 [YOLO 数据集规则](./yolo-dataset-rules)。
+
+独立评测时使用 `joint_prelabel` 和 `params: {"inference_only":true,"commit_mode":"preview","frame_indices":[43]}`。此模式不读旧框作种子，空预测也保留在 `independent_predictions`。转成单帧替换结构后只送 `validate_annotation_batch` 比对，禁止将其作为写入操作。常规补标合并了旧框，不可据此估算模型召回率。
+
+### 4. 检查一根候选血条
+
+下面的 `tools/call` 参数以耶索德 f=43 为例。它只检查坐标，不写入标签。
+
+```json
+{"name":"inspect_box_edges","arguments":{"sample_id":"20261223_cn_nemu_yesod_b01_hina_dress_mika_costred_30fps","frame_idx":43,"box":{"cls_name":"stu_h_bar","cx":0.378125,"cy":0.724306,"w":0.048438,"h":0.009722},"zoom":6}}
+```
+
+该帧的候选框为 `[453,518,515,525]`，估计框为 `[453,519,515,527]`。白边估计只供核对。遮挡图标下缺少成对白边的另一候选会得到 `uncertain`，需重新定位。身体框传入对应的规范学生名，轮廓结果不判断身份。
+
+### 5. 其他工具与专项任务
+
+| MCP 工具名（对应 CLI 子命令） | 核心职责与 Token 预算控制 | 关键参数与 `#12 · stu_h_bar` 专项能力 |
+| --- | --- | --- |
+| `get_dataset_overview` (`overview`) | 全局进度、已注册 `yolo_classes`、`classes_sha256` 与分页样本摘要（`< 4 KB`） | `filter_state`（如 `"raw"` / `"approved"`）、`missing_class`、`has_open_issues` |
+| `inspect_sample` (`sample <id>`) | 单样本元数据、配队主战/支援角色拆解（`formation_roles`）、`labels_sha256`、RLE 时间线切片 | 新增返回 **`hp_bar_box_count`** 与 **`frames_missing_hp_bars_with_chars`**，一秒定位亟待回填血条的存量样本 |
+| `query_frames` (`frames <id>`) | 按 `ref_frame` 去重查询帧状态与归一化框（硬上限 `limit <= 100`） | `frame_range: [start, end]`（0 基闭区间）、`stride`、`label_sources`、`anomaly_rule`（如 `"qa-05c"`） |
+| `render_inspection_view` (`render <id>`) | 渲染 `< 250 KB` WebP 视觉巡检图（`return_mcp_image: true` 可直接向多模态模型内联返回图片） | `som_frame`（整帧 `1 px` 精细描边，绝不遮盖血条左右 `1 px` 白端盖）、**`crop_grid`**（对超薄 `stu_h_bar` 与 `25×40 px` 远景小人带上下文外扩放大，便于 AI 肉眼核验 `[左白框..右白框]` 对齐）、`temporal_strip`、`formation_header` |
+| `run_auto_assist` (`assist <id>`) | 统一自动化预标注、结构吸附、光流追踪与确定性 QA 引擎 | 支持 `joint_prelabel`, `ground_hp_bars`、`track_boxes_4dof`、`vlm_ground_boxes`、`onnx_prelabel`、`detect_noncombat_spans`、`qa_deterministic_scan`（详列于下表） |
+| `apply_label_operations` (`patch <id>`) | 带 `expected_labels_sha256` CAS 校验的原子 CSR 批量写框（固定写入 `AUTO_PRELABEL = 1`） | 默认开启 `expand_duplicate_run: true` 自动同步静帧实体；`on_human_verified: "skip_and_propose"` 安全分流已审帧 |
+| `manage_review_and_proposals` (`review <id>`) | 读取或追加待审项 | `list`、`upsert_issues` |
+| `register_yolo_class` (`classes`) | 向根 `yolo_classes.yaml` 尾部追加合法新类 | 强制校验 `FORMATION_PRIOR_REQUIRED`（仅限编队内 SchaleDB `en_name` 学生及内置通用类 `"stu_h_bar"`） |
+| `sync_dataset_index` (`sync`) | `O(N)` 按类名收敛分布式 `labels.pb` 词表并原子重建 Parquet / `dataset_index.pb` | 默认开启 `PARTIAL_CACHE_SYNC_BLOCKED` 局部缓存防缩水保护 |
+| `export_yolo_dataset` (`export-yolo`) | 频次过滤（默认 `min_boxes = 50`）紧凑重排 `0..K-1` 流式导出 Ultralytics 训练集 | `excluded_box_policy = "drop_frame"`；支持 `sample_ids` 精确限定已完成血条标注的样本子集 |
+
+`run_auto_assist` 核心 `task` 子任务与血条协同参数（同样集成于前端 **`AI 辅助与质检`** 弹窗）：
+
+- `ground_hp_bars` 可用已有角色框、单帧 `seed_points` 或 `scan_unanchored:true` 找新增条。无锚扫描依赖绿色起点，可能遗漏满盾、暗屏或残血条。
+- `track_boxes_4dof` 接受 `seed_frames`。只追条时保留其他类，检查种子和交叉处的实际画面。
+- **`task: "vlm_ground_boxes"` + `include_hp_bars: true`**：两阶段多模态视觉定位默认严格剔除头顶血条以贴合角色肢体；显式开启 `include_hp_bars: true` 时，可在无角色种子的浓烟帧同步定位 `stu_h_bar` 并交由局部外框吸附器精修。
+- **`task: "onnx_prelabel"`**：加载已注册的 `.onnx` 模型批量推理；直接命中的 `stu_h_bar` 不受 `formation` 角色名单限制直通 `tier_a`（最小高度门限放宽至 `2.5 px` 等比缩放），同时在 `tier_b` 未知角色候选框中继续严格剔除 `stu_h_bar`。针对未入库/新实装角色的预标注增强，规划通过独立的离线粗分类定位模型（`0: student`，可选 `1: stu_h_bar`）补强 `tier_b` 定位并结合剩余 `formation` 名单完成身份归属，严禁向生产细粒度模型混入 `person` 超类（完整规范见[BAAS YOLO 数据集规则 §8](./yolo-dataset-rules)）。
+- **`task: "qa_deterministic_scan"`**：全量执行 `QA-01..07`，涵盖远景总力战小人尺度 `QA-05B`（`>= 20 × 30 px`）、血条专属几何门禁 `QA-05C_HP_BAR_GEOMETRY`（`34 <= w <= 86 px`、`2.5 <= h <= 20 px`、`w / h >= 3.0`）、多实例匿名血条免报 `QA-04B` 跳变告警，以及 `QA-06_EMPTY_COMBAT_FN` 浓烟帧指引。
+
+### 6. 存量回填与遮挡案例
+
+```mermaid
+flowchart LR
+  S1["原图查漏"] --> S2["联合预览"]
+  S2 --> S3["逐框对照与整帧核验"]
+  S3 --> S4["人工采纳与校准"]
+```
+
+#### 工作流一：存量 `HUMAN_VERIFIED` 角色数据集快速回填 `#12 · stu_h_bar`（消除假阴性背景污染）
+
+> **关键防坑**：像 `legacy_cvat_yolo_v1_cn_741f`（741 帧已核验，2,912 个角色框，`0` 个 `stu_h_bar`）这类早期纯角色标注样本，若未补标血条就与新标了 `stu_h_bar` 的样本混合导出训练 `12: stu_h_bar`，旧样本上 2,900+ 条清晰可见却未打框的头顶血条会被全部当作**背景负样本**惩罚，直接摧毁血条检测召回率！在联合导出 `stu_h_bar` 前，必须通过 `sample_ids` 限定已完成血条标注的会话，或按以下 4 步在数分钟内完成存量回填：
+
+1. **定位缺口样本**：调用 `inspect_sample(sample_id="legacy_cvat_yolo_v1_cn_741f")`，检查 `frames_missing_hp_bars_with_chars > 0`。
+2. **零破坏生成全量血条提案**：无需解锁 `HUMAN_VERIFIED` 帧，直接调用：
+   ```json
+   {
+     "name": "run_auto_assist",
+     "arguments": {
+       "sample_id": "legacy_cvat_yolo_v1_cn_741f",
+       "task": "ground_hp_bars",
+       "params": {
+         "commit_mode": "stage_proposals",
+         "stride": 1
+       }
+     }
+   }
+   ```
+3. 先看无框全景再逐一检查候选。向 `crop_grid` 显式传入 `crop_items`，用 `inspect_box_edges` 检查细边。
+4. 核对新增条和原有角色是否完整，再按帧确认。仅有提案的样本不能视为已补齐。
+
+#### 工作流二：含重度浓烟遮挡的远景总力战冷启动标注（以 `yesod_b01` / `frr_tiphareth` 为例）
+
+1. **建类与切租约**：`inspect_sample` 读取 `formation_roles`，对尚未入库的主战角色（如 `Hina (Dress)`、`Tsubaki`）调用 `register_yolo_class`；将前端工具栏切换为 **`AI MCP`** 写模式。
+2. 用 `detect_noncombat_spans` 预览候选区间，检查边界，真实战斗不得清空。
+3. **稀疏可见关键帧播种（每 `15–30` 帧取 1 帧清晰画面）**：在浓烟前后的清晰关键帧（如 `f=5, 25, 55, 85`）使用 `onnx_prelabel` / `vlm_ground_boxes`（或人工快速点 4 个角色框）完成角色定位，随即调用 `run_auto_assist(task="ground_hp_bars", params={"frame_range": [0, 90], "commit_mode": "apply_prelabel"})` 自动为所有可见角色吸附头顶 `stu_h_bar`。
+4. **分段精准追踪（清晰段全追 vs 浓烟段仅追血条）**：
+   - 在角色可见区间（如 `[0, 25]`、`[53, 715]`）运行常规 `track_boxes_4dof` 同步传播角色框与血条框；
+   - 在激光黑烟或 Boss 砸地 100% 遮蔽身体的区间（如 `[25, 55]`、`[715, 752]`），**限定 `only_classes: ["stu_h_bar"]` 单独追踪血条穿过浓烟**（对应前端弹窗勾选「仅追踪血条穿过浓烟」）：
+     ```json
+     {
+       "name": "run_auto_assist",
+       "arguments": {
+         "sample_id": "20261223_cn_nemu_yesod_b01_hina_dress_mika_costred_30fps",
+         "task": "track_boxes_4dof",
+         "params": {
+           "frame_range": [25, 55],
+           "only_classes": ["stu_h_bar"],
+           "commit_mode": "preview"
+         }
+       }
+     }
+     ```
+   - 按单帧可见性裁决。f=43 只有条，f=46 下方身体开始露出，f=50 需重新核对多人。完全白屏且没有可辨目标时建议跳过。
+5. 查看 QA 告警，也检查未命中和高分帧，逐帧人工核验。
+
+#### 工作流三：程序化合成冷启动 + 主动学习飞轮扩增至 `30,000+` 帧
+
+1. **首轮冷启动（零海量手绘）**：使用 UI 图集多状态血条合成器（自动覆盖绿血、100% 纯白盾、扣血灰槽、威压灰血、`V ≈ 90` 选牌暗屏与邻位 Buff 图标切条，并注入 `~92 px` 金框虎丸坦克条与机制灯笼负样本）叠加工作流一/二产出的 `200–300` 帧真实总力战黄金帧，训练首版 **`640×384`（`0.5 CIoU + 0.5 NWD`）** `.onnx` 模型。
+2. **注册新模型批量反哺（`onnx_prelabel`）**：将新 `.onnx` + `data.yaml` 注册至 `YoloModelManager`（前端「AI 辅助与质检 -> 模型管理」或放入用户模型目录），对剩余二十余个 `raw` 录制会话批量执行 `onnx_prelabel`（自动输出编队内角色框 + 免编队过滤的 `stu_h_bar`）与 `qa_deterministic_scan`。
+3. 先查异常，再覆盖余下所有待采纳帧，未核验结果保持待审。

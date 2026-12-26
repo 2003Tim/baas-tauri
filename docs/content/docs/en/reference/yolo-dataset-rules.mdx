@@ -13,7 +13,7 @@ This page specifies the mandatory engineering rules governing the **BAAS Battle 
 
 ## 1. Single Source of Truth (SSOT) & Layered Artifact Architecture
 
-The authoritative SSOT for battle recordings and labels is **ModelScope `Pur1fy/BAAS-Dataset` (`master` branch)** (while Hugging Face `Pur1fy/BlueArchive-YOLO-CharacterDetection-dataset` tag `legacy-yolo-v1` is preserved as an immutable historical archive). Flat Ultralytics directories (`images/*.png + labels/*.txt`) are **ephemeral build artifacts** streamed on demand and must never be hand-maintained as primary storage.
+The authoritative SSOT for battle recordings and labels is **ModelScope `Pur1fy/BAAS-Dataset` (`master` branch)** (while Hugging Face `Pur1fy/BlueArchive-YOLO-CharacterDetection-dataset` tag `legacy-yolo-v1` is preserved as an immutable historical archive; the sibling `cost_benchmark/` directory hosts 8 standalone JP cost detection MCAPs and per-frame ground-truth indices independently of `battle_recordings/` and the YOLO annotator—see [Auto Fight & Recognition Development](./auto-fight-dev)). Flat Ultralytics directories (`images/*.png + labels/*.txt`) are **ephemeral build artifacts** streamed on demand and must never be hand-maintained as primary storage.
 
 | Path (under `battle_recordings/`) | Mutability | Git LFS | Authoritative Role |
 | --- | --- | :---: | --- |

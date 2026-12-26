@@ -156,6 +156,113 @@ if pass_method == 1:
     return requests.post(url, files=files)
 ```
 
+## Character Localization Under Heavy Occlusion & Two-Tier HP-Bar Anchor-Bound Tracking
+
+In Total Assault and Final Restriction Release encounters (such as `Yesod` laser-explosion black smoke, 3D boss fist slams, and 6-striker `Tiphareth` brawls), opaque 3D particle VFX routinely **occlude 100% of allied 3D character meshes** for `0.67–1.03 s` (`20–31` frames), leaving only Unity Screen-Space Overlay UI HP bars visible on top of the smoke. To prevent missed EX casts, mis-targeted buffs, or `(0, 0)` click crashes when single-frame character detections drop to zero, `BAAS_Cpp` pairs **unified YOLO full-outer-frame HP-bar detection + in-ROI 1D column state scanning + pre-card Two-Tier Anchor-Bound state-machine tracking** (for offline annotation and detector anti-poisoning rules, see [BAAS YOLO Dataset Rules](./yolo-dataset-rules)).
+
+### Why Pure Traditional CV Full-Frame HP-Bar Detection Fails in Blue Archive
+
+MOBA-style HSV green-bar thresholding, contour vertex filtering, and fixed level-badge template matching break systematically in Blue Archive across five empirical failure modes:
+
+1. **Pure-White Shields (`S < 12, V ≈ 235`)**: Group shields (`Yuuka (Track)`, `Shizuko (Swimsuit)`) fill the bar with bright achromatic white; a low-HP student under a heavy shield has `80%–100%` white pixels and zero green pixels, aliasing directly with `1 px` white bar borders and white speech/reload bubbles.
+2. **Three Gray-HP States & Partial-Fill Centroid Bias**: (i) Depleted slate-gray empty troughs (`HSV ≈ [110, 32, 152]`) shrink green-only blobs toward the left, shifting `cx` by **`-20 to -25 px`** at 27% HP (missing narrow `30–65 px` striker colliders); (ii) `Kurokage` intimidation gray max-HP corrosion; and (iii) **EX card-aiming dimmed screens**—the moment an EX card is lifted to aim, the engine dims non-highlighted layers to **`V ≈ 90–95`**, blinding `V >= 120` HSV detectors at the exact moment targeting is required.
+3. **UI Z-Order Neighbor Badge Cuts & Frontline Stacking**: Closer (`larger Y`) teammates' pentagon Buff/Debuff icons render directly over rear teammates' HP bars on the UI Z-axis, slicing a `60 px` bar into two separate fragments or merging stacked frontline bars (`dx = 18 px, dy = 0..7 px`) into a single blob.
+4. **No Left Level Box + `1.6×` Dynamic Bar Zoom**: Allied HP bars have no rigid left-side level box and scale dynamically from `70–74 × 7–9 px` (mainline/commissions) down to `51–62 × 5–7 px` (`Yesod`) and `45–60 × 4–6 px` (6-striker `Tiphareth` FRR), alongside same-layer distractors such as `~92 px` `Toramaru` T.S. tank green bars and `~60–76 px` `Yesod`/`Hieronymus` mechanic lantern bars.
+5. **Non-Linear `1/Z` 3D Mesh vs. Damped 2D UI Zoom Offset**: Unity dampens 2D UI HP-bar zoom (`71 -> 60 px`, `0.85×`) while 3D chibi meshes follow `1/Z` perspective (`H_body` shrinks from `123 px` in mainline stages to `36–50 px` on `Yesod`, `0.35×`). Vertical center offset `dy = cy_body - cy_bar` drops from `+77 px` to **`+24 to +29 px` (`~0.54 * H_body`)**—any hardcoded pixel offset or `W_bar`-proportional extrapolation (e.g., `+64 px`) clicks `11–22 px` below students' feet on empty floor.
+
+### Golden Division of Labor: Unified YOLO Outer-Frame Detection + In-ROI 1D Column Scan
+
+| Tier | Operator & Compute Cost | Exact Responsibility |
+| --- | --- | --- |
+| **1. Structural Localization (YOLO `#12 · stu_h_bar`)** | Shares the single `640×384` YOLOv8n/11n forward pass (**`~0 ms` extra backbone cost, `0` new Slim-ORT ops**) | Regresses the complete `[left_white_border .. right_white_border]` physical outer container (`45–74 × 5–11 px`) across green HP, pure-white shields, all three gray-HP states, `V ≈ 90` EX-aiming dim screens, and partial badge cuts—yielding an unbiased structural center `cx_bar` while rejecting `~92 px` gold-framed tank bars and raid lanterns |
+| **2. Intra-Bar State Parsing (1D Column Pixel Scan)** | Column-wise scan inside the locked `1280×720` HP-bar ROI (**`< 0.02 ms` CPU**) | Classifies interior columns across the locked `~60 × 7 px` strip into green/low-HP fill, pure-white shield, and slate-gray empty/corroded trough—automatically skipping columns occluded by high-saturation red/purple/orange Buff badges or speech bubbles to estimate live **`HP%`** and **`Shield%`** |
+
+### The EX Bullet-Time Trap (`0.20×` `Time.timeScale`) & Two-Tier Anchor-Bound State-Machine Tracker
+
+<Callout type="warn" title="Why Runtime Must Never Wait for Smoke to Clear After Lifting an EX Card">
+  During normal `>>>` acceleration, Unity runs at `Time.timeScale ≈ 1.67×` (`5/3×`), so a `0.67–0.80 s` wall-clock flash-plus-smoke cloud spans `1.12–1.34 s` of in-game clock. As soon as `skill_handler` executes `fight_select_slot_i` to lift an EX card for targeting, Blue Archive drops into **`Time.timeScale ≈ 0.20×` bullet-time (an `8.3×` slowdown)** and dims the arena to `V ≈ 90–95` **with no X-ray target outline rendered through 3D particle smoke**. A `0.7 s` smoke cloud stretches to **`5.6–6.7 s` of wall-clock time (`168–200` frames)**—exceeding `AppearThenClickProcedure`'s `20 × 0.3 s = 6.0 s` (`TooManyClicksBetweenTwoClicksError`) click budget. Target coordinates **must** be tracked continuously in the background *before* `fight_select_slot_i` lifts the card.
+</Callout>
+
+Because an individual `stu_h_bar` carries zero character identity (`I(bar; StudentID) = 0`), `ObjectPositionUpdater` exploits the closed-world squad prior (`<= 1` instance per striker class in `formation.front`) and maintains a per-striker **Two-Tier Anchor-Bound Finite-State Machine** in `< 0.05 ms` CPU at 10 Hz:
+
+```text
+[CONFIRMED_BODY] (High-confidence YOLO char_body detection)
+  │  • Updates 6-DoF Constant-Velocity Kalman state [cx, cy, vx, vy, w, h] directly
+  │  • Pairs with overhead stu_h_bar in head-cone gate; seeds Δy^(0) = 0.54 * H_body
+  │    and calibrates per-student online EMA offset (Δx_c, Δy_c) & reference width W_bar_ref,c
+  ▼ (Body drops out in 100% smoke, while a unique gated stu_h_bar matches)
+[OCCLUDED_BAR_GUIDED] (HP-bar structural anchor guidance)
+  │  • Gates: bar width in [45, 74] px AND 2nd-nearest margin d2 - d1 > 25 px (Ambiguity Margin Gate)
+  │  • Virtual measurement: cx_hat = cx_bar + Δx_c,  cy_hat = cy_bar + Δy_c * (W_bar(t) / W_bar_ref,c)
+  │  • Captures mid-smoke sprints (+89 px) and boss fist-slam impulse knockbacks (+90 px) on isolated carries
+  ▼ (Whiteout flash / 2D EX cut-in / stacked frontline cluster d2 - d1 <= 25 px refusing risky re-binding)
+[COASTING] (Damped inertial prediction bounded by TTL)
+     • Propagates damped CV Kalman velocity (γ = 0.92/step) and freezes intra-cluster topology to prevent
+       frontline ID switches (e.g. Mika <-> Hoshino (Swimsuit))
+     • Strictly guards nullopt so missing tracks never degenerate toward (0, 0) top-left blind clicks
+```
+
+Phased runtime rollout (`Phase 0 -> Phase 1 -> Phase 2`):
+
+1. **`Phase 0` (Mandatory Prerequisite)**: Align `BAAS_yolo.cpp` preprocessing with Ultralytics LetterBox geometry, annotate zoomed-out raid chibis (`25–35 × 36–50 px`) and new carries, and migrate to **`640×384` (16:9)** rectangular ONNX input so `CONFIRMED_BODY` track seeds lock reliably before smoke events.
+2. **`Phase 1` (Zero-Label Runtime Baseline)**: Guard the `nullopt -> (0, 0)` click bug in `skill_handler::_calc_target_p` and upgrade infinite-TTL static `obj_last_appeared_pos` caching to per-class 6-DoF Constant-Velocity Kalman filtering with TTL prior to `fight_select_slot_i`.
+3. **`Phase 2` (Full Occlusion & Knockback Tracking)**: Activate `#12 · stu_h_bar` (`0.5 CIoU + 0.5 NWD` loss) in the unified `640×384` YOLO head + in-ROI 1D column scanner + Two-Tier Anchor-Bound FSM with the `25 px` Ambiguity Margin Gate.
+
+## Two-Stage Student Retreat Detection Architecture
+
+High-difficulty raids (Insane / Torment / Lunatic) require fast detection when a frontline student unexpectedly retreats (is defeated) so doomed runs can restart immediately. Any single-source detector faces a fundamental tradeoff: periodically opening the Pause Menu disrupts frame-tight timelines on healthy runs, whereas restarting solely on visual disappearance of `YOLO char_body + stu_h_bar` causes **catastrophic false restarts** during 1s whiteout flashes (`f=28..35`), 3D boss hand slams (`f=718..748`), dense speech/emoji bubble clusters, or `NO_HUD_ANIM` 2D EX cut-ins.
+
+Runtime solves this with a **Two-Stage Architecture** pairing a **zero-overhead silent visual auxiliary trigger** with **on-demand Pause Menu (`Pause Modal`) 100% deterministic confirmation**:
+
+```text
+Live 10 Hz Combat Stream (0 ms extra pause overhead)
+  │
+  ├─► [Stage 1: Silent COMBAT_HUD Visual Auxiliary Trigger]
+  │     • Active strictly during verified COMBAT_HUD (paused during 2D EX cut-ins, global whiteouts & transitions)
+  │       outside multi-bar frontline merge zones
+  │     • Watches for simultaneous dual loss of a tracked striker's YOLO char_body AND bound #12 stu_h_bar:
+  │         - Low-HP fast path (0.6–0.8 s dual loss): last in-ROI 1D column scan recorded critical HP% (< 20%–25%)
+  │         - Sudden-burst path (1.2–1.5 s dual loss): neither body nor bound stu_h_bar re-emerges after nuke VFX clears
+  │     • Transitions unit state to SUSPECT_RETREATED only — never triggers a blind restart directly!
+  │
+  └─► [Stage 2: On-Demand Pause Menu 100% Deterministic Confirmation]
+        • Triggered ONLY when SUSPECT_RETREATED fires under an active retreat-restart / fallback workflow policy:
+          clicks the top-right Pause button [||] once
+        • Inspects the static, occlusion-free Pause Menu squad status cards for deterministic alive / retreated state:
+            - Retreat Confirmed (100% certain) ──► Immediately executes fight_execute_restart (or retreat branch)
+            - All Units Alive (extreme VFX only) ──► Closes Pause Menu, resumes fight & resets suspect cooldown hysteresis
+```
+
+| Metric | Pure Visual Restart | Periodic Pause Polling | **Two-Stage (Silent YOLO Trigger + Pause Menu Confirmation)** |
+| --- | --- | --- | --- |
+| **Pacing Overhead on Healthy Runs** | `0 ms` | High (repeated pause stalls) | **`0 ms` (`0` pauses across 99%+ healthy runs)** |
+| **False-Restart Rate in Smoke / Flash / Bubbles** | High (ruins winning tickets) | `0%` | **`0%` (100% deterministic static Pause Menu verification)** |
+| **True Retreat Restart Latency** | `~0.8–1.5 s` | Tied to polling period | **`~1.0–1.8 s` (single on-demand pause upon suspect trigger)** |
+
+## Cost Detection (`CostUpdater`) Contract & Benchmark Dataset
+
+Combat cost monitoring in `BAAS_Cpp` is implemented by `CostUpdater` (`apps/BAAS/src/module/auto_fight/screenshot_data/CostUpdater.cpp`), backed by `apps/BAAS/resource/feature/fight.json` (positive/negative polarity RGB checks), `apps/BAAS/resource/image/shared/image_info/plot/cost_mask.json`, `apps/BAAS/resource/image/shared/plot/cost_mask/{10.0..22.0}.png`, and `resource/static.json` (`/BAAS/auto_fight/cost/recognize_y/{normal,infinite_assault}`). It runs in three stages:
+
+1. **Polarity Check (`cost_is_positive`)**: Evaluates `fight_<battle_type>_cost_positive` and `fight_<battle_type>_cost_negative` RGB features to distinguish normal blue positive cost bars from orange negative `Cost Over` bars (up to `-5` cost deficit).
+2. **Max-Cost Cap Detection (`detect_max_cost`)**: Loads candidate binary `cost_mask` templates for the current mode, extracts per-block rectangles, runs `Canny(50, 150)` + `HoughLinesP(1, π/180, 5, 5, 10)` inside each block, and picks the `max_cost` with the fewest interior edge lines. During negative `Cost Over`, the game renders only the leftmost `5` blocks, so only the first `negative_cost_check_block_count = 5` blocks are inspected.
+3. **Continuous Cost Scan (`_detect_positive_cost` / `_detect_negative_cost`)**: Scans row `recognize_y` block-by-block for active fill and bright leading-edge pixels, scaling the final block by `0.5` for half-cap modes (`10.5`, `20.5`, `21.5`).
+
+| Mode (`battle_recordings` → `CostUpdater`) | Skill Slots | Candidate `max_cost` Caps | Mask ROI (`x1, y1, x2, y2`) | Scanline `recognize_y` | Negative Check Blocks |
+| --- | :---: | --- | --- | :---: | :---: |
+| `normal` → `normal` | 3 | `10.0, 10.5, 11.0` | `[824, 682, 1146, 698]` | `690` | First `5` blocks |
+| `final_restriction_rls` → `infinite_assault` | 5 | `20.0, 20.5, 21.0, 21.5, 22.0` | `[752, 687, 1149, 698]` | `692` | First `5` blocks |
+
+### Benchmark Dataset (ModelScope `Pur1fy/BAAS-Dataset` · `cost_benchmark/`)
+
+The lossless `1280×720` JP cost detection benchmark (`cost-bench-v1-jp-3456f`, **3,456 frames / 8 `max_cost` caps / 3.74 GiB**) is hosted in ModelScope **`Pur1fy/BAAS-Dataset@master`** for cost regression testing and algorithm development:
+
+- **Standalone Layout**: Physically decoupled from `battle_recordings/` (which holds YOLO character/HP-bar annotation sessions). All 3,456 lossless frames are packed bit-identically into 8 standard ROS 2 MCAP sessions directly under `cost_benchmark/samples/202602*_jp_cost_*_*f/` (O(1) `mmap` slicing via `McapBattleSample` and `McapDatasetTools`), accompanied by lightweight per-frame ground-truth indices (`cost_benchmark/max_cost_frames.parquet`, `3,456×15` with `gt_max_cost`, `battle_type`, `cost_updater_battle_type`, `mcap_relpath`, `frame_idx`, `frame_sha256`), `dataset_manifest.json`, and `baseline_cost_updater_v1.json`.
+- **Ground-Truth Scope**: `gt_max_cost`, battle mode, and slot count are verified ground truth across all 3,456 frames. Per-frame continuous floating-point cost (`BattleLabelTable.cost_tenths`, `valid_mask |= 0x01`) can be stored directly in `cost_benchmark/samples/<sample_id>/labels.pb` once annotated. The `baseline_*_v1` columns in `max_cost_frames.parquet` capture `CostUpdater` v1 diagnostic outputs only and are not human-verified labels.
+- **Reproducible `CostUpdater` v1 Baseline**:
+  - Positive frames (`3,218 / 3,218`): **`100.00%`** `max_cost` accuracy (`0` unknown-polarity frames);
+  - Negative `Cost Over` frames (`238` frames): **`87.82%` (`209 / 238`)** `max_cost` accuracy; overall **`99.16%` (`3,427 / 3,456`)**;
+  - All `29` misclassifications occur on 5-slot FRR negative `Cost Over` frames in `20.5` (`2`), `21.0` (`14`), and `21.5` (`13`), each off by ±0.5 cap, because only 5 narrow blocks are visible and `0.5–1 px` per-block width differences are sensitive to bright lava backgrounds and progress-edge Canny/Hough lines. New cost algorithms should gate against all 3,456 frames and specifically track these 29 failure cases in `cost_benchmark/baseline_cost_updater_v1.json`.
+
 ## Recognition Asset Maintenance
 
 When adding or updating recognition assets, confirm:

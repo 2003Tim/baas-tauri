@@ -13,7 +13,7 @@ description: BAAS 战斗录制与 YOLO 角色检测数据集的单一事实源�
 
 ## 1. 单一事实源（SSOT）与分层产物架构
 
-战斗数据集以 **ModelScope `Pur1fy/BAAS-Dataset`（`master` 分支）** 为唯一主线事实源（原 Hugging Face `Pur1fy/BlueArchive-YOLO-CharacterDetection-dataset` 的 `legacy-yolo-v1` 标签仅作为历史静态归档冻结保留）。所有 YOLO 训练集目录均为按需流式生成的**临时构建产物**，禁止直接手工维护散装 `images/*.png + labels/*.txt` 作为主数据源。
+战斗数据集以 **ModelScope `Pur1fy/BAAS-Dataset`（`master` 分支）** 为唯一主线事实源（原 Hugging Face `Pur1fy/BlueArchive-YOLO-CharacterDetection-dataset` 的 `legacy-yolo-v1` 标签仅作为历史静态归档冻结保留；同仓的 `cost_benchmark/` 独立存放 8 个日服费用检测评测 MCAP 与逐帧真值索引，与 `battle_recordings/` YOLO 录制及标注台解耦，详见[自动战斗与识别开发](./auto-fight-dev)）。所有 YOLO 训练集目录均为按需流式生成的**临时构建产物**，禁止直接手工维护散装 `images/*.png + labels/*.txt` 作为主数据源。
 
 | 文件路径（位于 `battle_recordings/`） | 可变性 | Git LFS | 权威职责 |
 | --- | --- | :---: | --- |

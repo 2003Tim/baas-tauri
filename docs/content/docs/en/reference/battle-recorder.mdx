@@ -3,7 +3,7 @@ title: Battle Data Recorder & ROS 2 MCAP Toolchain
 description: Isolated Conan build, CLI usage, ROS 2 MCAP + Protobuf3 storage contract, and Python/YOLO consumers for BAAS_Cpp baas_battle_collector.
 ---
 
-This page documents how to build and use the standalone battle data recording and screenshot benchmarking tools in `BAAS_Cpp` (`apps/tools/battle_recorder/`), along with the ROS 2 MCAP + Protobuf3 storage layout and Python / YOLO consumption workflow. For the underlying `ScreenshotFrame` / `FramePool` design and four-layer CMake boundaries, see [BAAS_Cpp Architecture & Execution Context Specification](./cpp-architecture); for recognition regions and auto-fight development, see [Auto Fight & Recognition Development](./auto-fight-dev).
+This page documents how to build and use the standalone battle data recording and screenshot benchmarking tools in `BAAS_Cpp` (`apps/tools/battle_recorder/`), along with the ROS 2 MCAP + Protobuf3 storage layout and Python / YOLO consumption workflow. For distributed class vocabulary reconciliation, compact `0..K-1` training export, and rare-class false-negative contamination guards, **read** [BAAS YOLO Dataset Rules](./yolo-dataset-rules); for the underlying `ScreenshotFrame` / `FramePool` design and four-layer CMake boundaries, see [BAAS_Cpp Architecture & Execution Context Specification](./cpp-architecture); for recognition regions and auto-fight development, see [Auto Fight & Recognition Development](./auto-fight-dev).
 
 <Callout type="info" title="Strictly Tools-Only — Zero Production BAAS_APP Pollution">
   `baas-mcap` and `baas-protobuf` are pulled only when both the Conan option `use_battle_tools=True` and the CMake option `BUILD_BAAS_TOOLS=ON` are enabled. Production `BAAS_APP`, OCR, Android, and default `ctest` builds (`conan-windows-msvc-release-baas`) never download, compile, or link MCAP or Protobuf.
@@ -215,16 +215,172 @@ with McapBattleSample(sample_dir) as sample:
 ```
 
 > If your annotator or training environment runs a newer Python `protobuf` major version (such as `5.x` / `6.x`), recompile the same `baas_battle_recording.proto` with a matching `protoc` / `grpcio-tools`—Protobuf3 binary wire format is 100% compatible across versions.
+>
+> Beyond YOLO character detection, the 8 standalone JP cost detection MCAPs stored under **`cost_benchmark/samples/202602*_jp_cost_*_*f/`** in ModelScope `Pur1fy/BAAS-Dataset` (3,456 frames spanning `max_cost = 10.0..22.0` including negative `Cost Over`, decoupled from `battle_recordings/`) reuse this exact `McapBattleSample` / `McapDatasetTools` zero-copy path alongside `cost_benchmark/max_cost_frames.parquet` for `CostUpdater` regression testing and algorithm development (see [Auto Fight & Recognition Development](./auto-fight-dev)).
 
-### 2. Streaming Export to Ultralytics YOLO Layout
+### 2. Streaming Export to Compact Ultralytics YOLO Layout
 
-After annotation, run `export_yolo_split.py` to export deduplicated labeled keyframes (with contiguous per-sample tail train/val splits to prevent frame leakage) into an ephemeral Ultralytics layout (`images/{train,val}`, `labels/{train,val}`, `data.yaml`) while keeping `.mcap + labels.pb` as the single source of truth:
+After annotation, run `export_yolo_split.py` (or companion `POST /api/v1/export/yolo` / `baas-annotator export-yolo`) to export `entity_id`-deduplicated labeled keyframes—with contiguous per-sample tail train/val splits and frequency-filtered `0..K-1` class compaction—into an ephemeral Ultralytics layout (`images/{train,val}`, `labels/{train,val}`, `data.yaml`, `export_manifest.json`) while keeping `.mcap + labels.pb` as the single source of truth (see [BAAS YOLO Dataset Rules](./yolo-dataset-rules)):
+
+- **Compact `0..K-1` Class Remapping**: Never export `0`-box or ultra-low-sample tail classes into `data.yaml`; filter active classes via `--min-boxes` (`50` recommended for production training) and `--min-frames`, compacting surviving classes into `0..K-1`.
+- **False-Negative Contamination Guard**: Default `--excluded-box-policy drop_frame` skips any frame containing a filtered-out rare-class box so visible unboxed chibi sprites never poison background gradients, while preserving true verified `0`-box negatives (**strictly limited** to `NO_HUD_ANIM` 2D EX cut-ins where neither character bodies nor allied HP bars exist).
+- **Heavy Smoke Occlusion & `#12 · stu_h_bar` Decoupling**: Never interpolate 100%-smoke-occluded character body boxes into single-frame training exports; heavy-smoke combat frames must either carry visible `#12 · stu_h_bar` full-outer-border boxes only (`0` character boxes, acting as automatic smoke Hard Negatives for character classes) or be excluded via `HUMAN_SKIP (3)` in character-only passes (see [BAAS YOLO Dataset Rules](./yolo-dataset-rules) and [Auto Fight & Recognition Development](./auto-fight-dev)).
 
 ```powershell
-$env:PYTHONPATH = "D:\github\BAAS_Cpp\apps\tools\battle_recorder\python;D:\github\BAAS_Cpp\build\conan-windows-msvc-release-tools\generated\battle_recorder"
-python D:\github\BAAS_Cpp\apps\tools\battle_recorder\python\export_yolo_split.py `
+uv run --project D:\github\BAAS_Cpp\apps\tools\battle_recorder\python `
+  python D:\github\BAAS_Cpp\apps\tools\battle_recorder\python\export_yolo_split.py `
   --samples-root D:\github\datasets\baas_autofight_v2\samples `
   --output-dir D:\tmp\yolo_export `
+  --min-boxes 50 `
+  --excluded-box-policy drop_frame `
   --val-ratio 0.15 `
-  --stride 1
+  --stride 1 `
+  --only-verified
 ```
+
+---
+
+## `baas-annotator` MCP Server & High-Efficiency AI Annotation Playbook
+
+The 14 MCP tools and annotation workbench share a local companion service. Preview machine output, then have a person verify the full frame. See [BAAS YOLO dataset rules](./yolo-dataset-rules).
+
+### 1. MCP Transports & Dual-Lease Safety Model
+
+`baas-annotator` exposes **Streamable HTTP**, **`stdio` auto-proxy**, and **deterministic JSON CLI** entrypoints backed by a single shared `McpToolDispatcher`:
+
+```powershell
+# Mode A: Live loopback companion daemon (serves both Tauri REST/SSE and Streamable HTTP MCP)
+# Streamable HTTP MCP endpoint: http://127.0.0.1:8765/mcp
+uv run --project <baas-cpp-root>/apps/tools/battle_recorder/python `
+  baas-annotator serve --battle-root <battle-root> --host 127.0.0.1 --port 8765
+
+# Mode B: Stdio MCP client command (transparently auto-proxies to 127.0.0.1:8765 when live so UI & AI share real-time state, or runs directly under .annotator.lock when offline)
+uv run --project <baas-cpp-root>/apps/tools/battle_recorder/python `
+  baas-annotator mcp --battle-root <battle-root>
+
+# Mode C: Deterministic JSON CLI (exit codes: 0=ok, 1=usage/IO, 2=validation, 3=CAS/lease/human-protected conflict)
+uv run --project <baas-cpp-root>/apps/tools/battle_recorder/python `
+  baas-annotator overview --battle-root <battle-root>
+```
+
+<Callout type="warn" title="Script output requires human review">
+  Keep the UI lease to stage proposals. Save manual edits before handing the lease to MCP. Machine labels can only be `AUTO_PRELABEL (1)`. Scripts cannot approve proposals or replace verified or skipped frames. Check the image even when QA passes, model confidence is high or a previous reviewer saved an empty frame.
+</Callout>
+
+### 2. Calibration and human review
+
+1. Open Calibration in the annotation workbench. The queue has 24 calibration frames, 7 regression cases and 30 holdout frames from six separate recordings. Inspect the unmarked image first. Count identifiable students and visible student bars independently. Label the holdout before running candidate detection on it. Download any missing MCAP in the dataset manager.
+2. Open a frame. Preview joint student and bar detection for a short range in the assist panel. `joint_prelabel` combines existing boxes, recognized main students and additional bars into a single full-frame proposal. Check for omissions when the model lacks a class, leaves candidates unassigned, returns no boxes or skips HUD frames. Select `stage_proposals` to save pending items in `ai_review.json`. Frame ranges are zero-based and inclusive.
+3. Review a proposal or the current frame. Compare the full frame before and after, then inspect each lossless crop. Blue indicates the original, dashed lines show the estimate and a separate color marks edits. Bars require paired rims and both endcaps. Body estimates use local contours. Keep the original and manually inspect or dismiss uncertain cases. Coordinates use native pixels with exclusive right and bottom edges.
+4. Confirm student identities and body outlines separately from bar endcaps. Review and accept only one frame at a time. Confirmation binds the proposal and both revisions. Stale or overlapping proposals, duplicate expansion, skipped frames and bulk acceptance are blocked. Trying an estimate or editing coordinates resets confirmation. Review and save as prompted. Read back both revisions after a conflict.
+5. Return to Calibration and compare the saved boxes. Check both categories before confirming the reference. A local receipt binds the original frame and labels. `labels.pb` remains authoritative. Changes to the image, boxes or classes invalidate the reference. Keep holdout recordings out of tuning.
+
+### 3. MCP inspection tools
+
+Four read-only tools supplement the existing ten. Use `tools/list` for the current schema.
+
+| Tool | Input and purpose |
+| --- | --- |
+| `get_calibration_queue` | No arguments. Alternatively run `baas-annotator calibration --battle-root <battle-root>`. Returns split membership, frame numbers, recording availability and confirmation status. |
+| `inspect_box_edges` | Supply `sample_id`, `frame_idx` and a `box` or saved `box_idx`. Optionally include `reference_box`. Returns the raw magnified crop and overlay as PNG blocks by default, plus edge evidence and original and estimated bounds. |
+| `audit_annotation_coverage` | Supply `sample_id` and up to 100 `frame_indices`. Lists body and bar counts, unseen main students, overlaps and outliers. Count differences only prompt inspection. |
+| `validate_annotation_batch` | Supply `sample_id` and 1–100 `replace_frame_boxes` operations with `expand_duplicate_run:false`. Returns per-frame changes and risks. Only frames with current human calibration receipts receive separate body and bar `metrics` including one-to-one class matches, misses, duplicates, pixel deltas and 1 px agreement. |
+
+The `joint_prelabel` task in `run_auto_assist` supports preview and staging only. Other candidate tasks include `onnx_prelabel`, `vlm_ground_boxes`, `ground_hp_bars`, `track_boxes_4dof` and `detect_noncombat_spans`. For bar-only tracking pass `only_classes:["stu_h_bar"]`. Lost tracks leave frames intact. Non-combat classification only proposes changes. `qa_deterministic_scan` reads saved labels, leaves pending reviews intact and cannot assess unsaved previews. AI access to `manage_review_and_proposals` is limited to `list` and `upsert_issues`. Production export requires `only_verified:true` under the [YOLO dataset rules](./yolo-dataset-rules).
+
+For independent evaluation run `joint_prelabel` with `params: {"inference_only":true,"commit_mode":"preview","frame_indices":[43]}`. This mode ignores saved boxes as anchors and keeps empty detections in `independent_predictions`. Format predictions as single-frame replacements only for `validate_annotation_batch`. Never submit them as edits. Ordinary backfill reuses existing labels and cannot measure independent recall.
+
+### 4. Inspect a candidate bar
+
+This `tools/call` example checks Yesod frame 43 without writing any labels.
+
+```json
+{"name":"inspect_box_edges","arguments":{"sample_id":"20261223_cn_nemu_yesod_b01_hina_dress_mika_costred_30fps","frame_idx":43,"box":{"cls_name":"stu_h_bar","cx":0.378125,"cy":0.724306,"w":0.048438,"h":0.009722},"zoom":6}}
+```
+
+The candidate bounds are `[453,518,515,525]`. The suggested bounds are `[453,519,515,527]`. Check the estimate against the original. Another candidate under the icons lacks paired rims and returns `uncertain`. Locate the missing bar independently. For a body box supply the canonical student name. A contour estimate cannot identify a student.
+
+### 5. Other tools and specialized tasks
+
+| MCP Tool (`CLI` Subcommand) | Core Responsibility & Token Budget | Key Parameters & `#12 · stu_h_bar` Capabilities |
+| --- | --- | --- |
+| `get_dataset_overview` (`overview`) | Global progress, registered `yolo_classes`, `classes_sha256`, disk cache, and paginated sample rows (`< 4 KB`) | `filter_state` (`"raw"` / `"approved"`), `missing_class`, `has_open_issues` |
+| `inspect_sample` (`sample <id>`) | Sample metadata, squad `formation_roles` (`main` vs. `support`), `labels_sha256`, `writer_lease`, RLE `timeline_spans` | Exposes **`hp_bar_box_count`** and **`frames_missing_hp_bars_with_chars`** to pinpoint sessions needing `stu_h_bar` backfill |
+| `query_frames` (`frames <id>`) | `ref_frame`-deduplicated frame & normalized box queries (hard-capped at `limit <= 100`) | `frame_range: [start, end]` (0-based inclusive), `stride`, `label_sources`, `anomaly_rule` (e.g. `"qa-05c"`) |
+| `render_inspection_view` (`render <id>`) | Renders `< 250 KB` cached WebP visual views (`return_mcp_image: true` attaches inline base64 WebP for multimodal inspection) | `som_frame` (`1 px` crisp strokes that never obscure `1 px` white bar endcaps), **`crop_grid`** (upscales thin `stu_h_bar` & `25×40 px` raid chibis with context margins to audit `[left_white_border .. right_white_border]` alignment), `temporal_strip`, `formation_header` |
+| `run_auto_assist` (`assist <id>`) | Unified pre-labeling, structural HP-bar snapping, 4-DoF tracking, non-combat detection, and `QA-01..07` engine | Tasks: `joint_prelabel`, `ground_hp_bars`, `track_boxes_4dof`, `vlm_ground_boxes`, `onnx_prelabel`, `detect_noncombat_spans`, `qa_deterministic_scan` (detailed below) |
+| `apply_label_operations` (`patch <id>`) | Atomic SHA-256 CAS (`expected_labels_sha256`) batch CSR writes (always tagged `AUTO_PRELABEL = 1`) | `expand_duplicate_run: true` syncs duplicate entity ticks; `on_human_verified: "skip_and_propose"` diverts verified frames safely |
+| `manage_review_and_proposals` (`review <id>`) | Read and stage pending items | `list`, `upsert_issues` |
+| `register_yolo_class` (`classes`) | Appends a canonical class to the tail of root `yolo_classes.yaml` | Enforces `FORMATION_PRIOR_REQUIRED` (restricted to in-formation SchaleDB `en_name` students plus built-in `"stu_h_bar"`) |
+| `sync_dataset_index` (`sync`) | Reconciles distributed `labels.pb` vocabularies in `O(N)` by name and rebuilds Parquet / `dataset_index.pb` | Guarded by `PARTIAL_CACHE_SYNC_BLOCKED` against partial-cache shrink |
+| `export_yolo_dataset` (`export-yolo`) | Frequency-filtered (`min_boxes = 50`) compact `0..K-1` Ultralytics export | `excluded_box_policy = "drop_frame"`; `sample_ids` scopes exports to bar-complete sessions |
+
+Key `run_auto_assist` tasks and HP-bar parameters (mirrored in the frontend **`AI Assist & QA`** modal):
+
+- `ground_hp_bars` uses saved body boxes, per-frame `seed_points` or `scan_unanchored:true` to find missing bars. Unanchored search starts from green pixels and can miss shields, dimmed bars and low health.
+- `track_boxes_4dof` accepts `seed_frames`. Bar-only tracking retains other classes. Check seed and crossing frames visually.
+- **`task: "vlm_ground_boxes"` + `include_hp_bars: true`**: Two-stage multimodal grounding excludes overhead HP bars from character body boxes by default; setting `include_hp_bars: true` grounds `stu_h_bar` containers on unseeded smoke frames refined by the structural outer-frame snapper.
+- **`task: "onnx_prelabel"`**: Runs registered `.onnx` models, admitting direct `stu_h_bar` predictions into `tier_a` even when `"stu_h_bar"` is absent from `formation` (min-height gate `2.5 px` scaled) while keeping `stu_h_bar` excluded from `tier_b` agnostic character proposals. To strengthen localization for unseen or newly released students without polluting production checkpoints with a `person` superclass, a separate offline coarse-grained locator (`0: student`, optional `1: stu_h_bar`) is planned to supply high-recall `tier_b` boxes paired with remaining `formation` candidates (see [BAAS YOLO Dataset Rules §8](./yolo-dataset-rules)).
+- **`task: "qa_deterministic_scan"`**: Executes `QA-01..07`, including zoomed-out raid chibi scale `QA-05B` (`>= 20 × 30 px`), dedicated `QA-05C_HP_BAR_GEOMETRY` (`34 <= w <= 86 px`, `2.5 <= h <= 20 px`, `w / h >= 3.0`), `QA-04B` multi-instance anonymous bar immunity, and `QA-06_EMPTY_COMBAT_FN` heavy-smoke guidance.
+
+### 6. Backfill and occlusion examples
+
+```mermaid
+flowchart LR
+  S1["Inspect originals"] --> S2["Preview joint candidates"]
+  S2 --> S3["Check all crops and the full frame"]
+  S3 --> S4["Human approval and calibration"]
+```
+
+#### Workflow 1: Backfilling `#12 · stu_h_bar` onto Existing `HUMAN_VERIFIED` Character Datasets (Eliminating False-Negative Background Noise)
+
+> **Critical Completeness Trap**: Legacy character-only verified sessions such as `legacy_cvat_yolo_v1_cn_741f` (741 verified frames, 2,912 character boxes, `0` `stu_h_bar` boxes) have thousands of visible overhead HP bars with no `stu_h_bar` labels. Exporting them alongside newly labeled `stu_h_bar` sessions into a joint multi-class training run forces YOLO to penalize 2,900+ visible HP bars as **background negatives**, collapsing `stu_h_bar` recall! Before joint `stu_h_bar` training, either scope `export_yolo_dataset(sample_ids=[...])` to bar-complete sessions or backfill legacy sessions in minutes via four steps:
+
+1. **Audit Bar Coverage Gap**: Call `inspect_sample(sample_id="legacy_cvat_yolo_v1_cn_741f")` and check `frames_missing_hp_bars_with_chars > 0`.
+2. **Stage Non-Destructive Full-Frame Bar Proposals**: Without unlocking `HUMAN_VERIFIED` frames, invoke:
+   ```json
+   {
+     "name": "run_auto_assist",
+     "arguments": {
+       "sample_id": "legacy_cvat_yolo_v1_cn_741f",
+       "task": "ground_hp_bars",
+       "params": {
+         "commit_mode": "stage_proposals",
+         "stride": 1
+       }
+     }
+   }
+   ```
+3. Inspect the unmarked overview first. Pass explicit `crop_items` to `crop_grid`, then check individual edges with `inspect_box_edges`.
+4. Verify all added bars and retained students before confirming each frame. Pending proposals do not count as completed coverage.
+
+#### Workflow 2: Cold-Start Giant Boss Raid Annotation with Heavy VFX Smoke (`Yesod` / `Tiphareth`)
+
+1. **Register Missing Main Strikers & Acquire Lease**: Call `inspect_sample` to read `formation_roles`, register any missing `main` strikers (e.g., `Hina (Dress)`, `Tsubaki`) via `register_yolo_class`, and switch the toolbar lease to **`AI MCP`**.
+2. Preview `detect_noncombat_spans`. Inspect boundaries and preserve actual combat frames.
+3. **Seed Sparse Clear Keyframes (`stride: 15..30`)**: On clear frames flanking smoke events (e.g., `f=5, 25, 55, 85`), ground character bodies via `onnx_prelabel` / `vlm_ground_boxes` (or quick human 4-point seeds), then run `run_auto_assist(task="ground_hp_bars", params={"frame_range": [0, 90], "commit_mode": "apply_prelabel"})` to snap `stu_h_bar` containers above every visible striker.
+4. **Split Clear-Span Full Tracking vs. Smoke-Span Bar-Only Tracking**:
+   - Across clear combat spans (`[0, 25]`, `[53, 715]`), run standard `track_boxes_4dof` across all classes (`char_body` + `stu_h_bar`);
+   - Across 100%-smoke or 3D boss-slam spans (`[25, 55]`, `[715, 752]`), pass **`only_classes: ["stu_h_bar"]`** (matching the *"Track HP bars only through smoke"* toggle in `AssistAndModelsModal`):
+     ```json
+     {
+       "name": "run_auto_assist",
+       "arguments": {
+         "sample_id": "20261223_cn_nemu_yesod_b01_hina_dress_mika_costred_30fps",
+         "task": "track_boxes_4dof",
+         "params": {
+           "frame_range": [25, 55],
+           "only_classes": ["stu_h_bar"],
+           "commit_mode": "preview"
+         }
+       }
+     }
+     ```
+   - Check visibility frame by frame. Only bars remain at f=43, a partial body emerges at f=46 and multiple students return at f=50. Skip fully obscured whiteouts.
+5. Review alerts, missed detections and high-confidence results. Have a person verify each frame.
+
+#### Workflow 3: Procedural Synthesis Bootstrap + Active-Learning Flywheel to `30,000+` Frames
+
+1. **Zero-Drudgery Cold Bootstrap**: Combine the procedural UI-atlas multi-state bar compositor (covering green HP, 100% pure-white shields, slate-gray troughs, Kurokage gray corrosion, `V ≈ 90` EX-aiming dim screens, and Z-order badge cuts, plus unlabeled `~92 px` gold-framed `Toramaru` tank and raid lantern negatives) with `200–300` MCP-curated real raid hard frames to train the initial **`640×384` (`0.5 CIoU + 0.5 NWD`)** `.onnx` model.
+2. **Batch `.onnx` Pre-Label Flywheel**: Register the trained `.onnx` + `data.yaml` in `YoloModelManager` (`AI Assist & QA -> Models`) and batch-run `onnx_prelabel` + `qa_deterministic_scan` across all remaining `raw` MCAP sessions (simultaneously emitting squad-locked `char_body` and formation-exempt `stu_h_bar`).
+3. Review anomalies first, followed by every remaining frame proposed for acceptance. Leave unchecked items pending.
