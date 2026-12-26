@@ -17,6 +17,7 @@ import {
   computeCvat2PointPreviewRect,
   computeCvat4PointPreviewEnvelope,
   computeFitViewport,
+  getGhostBoxKey,
   getResizeHandlesForRect,
   hitTestBoxesWithCycle,
   imageRectToCanvasRect,
@@ -24,15 +25,19 @@ import {
   isHpBarClassName,
   normalizedBoxToPixelRect,
   RESIZE_HANDLES,
+  resolveGhostBoxVisualMeta,
   resolveYoloClassColor,
   zoomViewportAtCursor,
   type Cvat2PointDraft,
   type Cvat4PointDraft,
 } from "@/features/auto-fight/annotation/canvas/cvatBoxMath";
 import {
+  resolveCanvasFocusTarget,
   resolveCanvasPointerDownAction,
+  resolveGhostBoxRenderStyle,
   resolveHoverCanvasState,
   resolveIdleCanvasCursor,
+  resolveRealBoxRenderStyle,
   shouldClearSelectionOnPanEnd,
   stepPanGestureMove,
   type ActiveCanvasDragGesture,
@@ -160,7 +165,7 @@ export interface CvatAnnotationCanvasProps {
   readonly onSpacePanActivity?: () => void;
 }
 
-function drawSceneCanvas(
+export function drawSceneCanvas(
   ctx: CanvasRenderingContext2D,
   canvasWidth: number,
   canvasHeight: number,
@@ -174,6 +179,8 @@ function drawSceneCanvas(
   yoloClasses: readonly YoloClassEntry[],
   selectedBoxId: number | null,
   hoveredBoxId: number | null,
+  hoveredGhostKey: string | null,
+  hasActiveDraft: boolean,
   outsideDim: boolean,
   activePreviewOverride: { readonly boxId: number; readonly rect: PixelRect } | null
 ): void {
@@ -225,21 +232,46 @@ function drawSceneCanvas(
   ctx.strokeRect(frameRect.x1 - 0.5, frameRect.y1 - 0.5, fw + 1, fh + 1);
 
   const classMap = new Map<number, YoloClassEntry>();
+  const classByName = new Map<string, YoloClassEntry>();
   for (let i = 0; i < yoloClasses.length; i++) {
     const c = yoloClasses[i]!;
     classMap.set(c.id, c);
+    classByName.set(c.name, c);
   }
 
-  // Outside-dim focus overlay on selected or hovered box
-  const focusId = selectedBoxId ?? hoveredBoxId;
-  if (outsideDim && focusId !== null) {
-    const focusBox = boxes.find((b) => b.id === focusId);
-    if (focusBox) {
-      const imgRect =
-        activePreviewOverride && activePreviewOverride.boxId === focusBox.id
-          ? activePreviewOverride.rect
-          : normalizedBoxToPixelRect(focusBox, imageWidth, imageHeight);
-      const cr = imageRectToCanvasRect(imgRect, viewport);
+  const totalBoxCount = boxes.length + ghostBoxes.length;
+  const focusTarget = resolveCanvasFocusTarget({
+    boxes,
+    ghostBoxes,
+    selectedBoxId,
+    hoveredBoxId,
+    hoveredGhostKey,
+    hasActiveDraft,
+  });
+
+  // Outside-dim focus overlay on selected or hovered real/ghost box
+  if (outsideDim && focusTarget !== null) {
+    let focusImgRect: PixelRect | null = null;
+    if (focusTarget.kind === "box") {
+      const focusBox = boxes.find((b) => b.id === focusTarget.id);
+      if (focusBox) {
+        focusImgRect =
+          activePreviewOverride && activePreviewOverride.boxId === focusBox.id
+            ? activePreviewOverride.rect
+            : normalizedBoxToPixelRect(focusBox, imageWidth, imageHeight);
+      }
+    } else {
+      for (let i = 0; i < ghostBoxes.length; i++) {
+        const g = ghostBoxes[i]!;
+        if (getGhostBoxKey(g, i) === focusTarget.key) {
+          focusImgRect = normalizedBoxToPixelRect(g, imageWidth, imageHeight);
+          break;
+        }
+      }
+    }
+
+    if (focusImgRect) {
+      const cr = imageRectToCanvasRect(focusImgRect, viewport);
       ctx.fillStyle = "rgba(6, 10, 18, 0.52)";
       ctx.fillRect(frameRect.x1, frameRect.y1, fw, Math.max(0, cr.y1 - frameRect.y1));
       ctx.fillRect(frameRect.x1, cr.y2, fw, Math.max(0, frameRect.y2 - cr.y2));
@@ -253,50 +285,94 @@ function drawSceneCanvas(
     }
   }
 
-  // Draw AI Review cyan dashed ghost-boxes
-  if (ghostBoxes.length > 0) {
+  const drawGhostBox = (g: GhostProposalBox, ghostKey: string) => {
+    const meta = resolveGhostBoxVisualMeta(g, classMap, classByName);
+    const style = resolveGhostBoxRenderStyle({
+      ghostKey,
+      isHpBar: meta.isHpBar,
+      focusTarget,
+      totalBoxCount,
+    });
+    const imgRect = normalizedBoxToPixelRect(g, imageWidth, imageHeight);
+    const cr = imageRectToCanvasRect(imgRect, viewport);
+    const bw = cr.x2 - cr.x1;
+    const bh = cr.y2 - cr.y1;
+    const dashPattern = style.focused ? [7, 4] : [6, 4];
+
     ctx.save();
-    ctx.setLineDash([6, 4]);
-    for (let i = 0; i < ghostBoxes.length; i++) {
-      const g = ghostBoxes[i]!;
-      const imgRect = normalizedBoxToPixelRect(g, imageWidth, imageHeight);
-      const cr = imageRectToCanvasRect(imgRect, viewport);
-      const bw = cr.x2 - cr.x1;
-      const bh = cr.y2 - cr.y1;
-
-      ctx.strokeStyle = "rgba(0, 0, 0, 0.8)";
-      ctx.lineWidth = 3.2;
-      ctx.strokeRect(cr.x1, cr.y1, bw, bh);
-
-      ctx.strokeStyle = "#22d3ee";
-      ctx.lineWidth = 1.8;
-      ctx.strokeRect(cr.x1, cr.y1, bw, bh);
-
-      ctx.fillStyle = "rgba(34, 211, 238, 0.08)";
+    if (style.fillAlpha > 0) {
+      ctx.globalAlpha = style.opacity * style.fillAlpha;
+      ctx.fillStyle = meta.color;
       ctx.fillRect(cr.x1, cr.y1, bw, bh);
-
-      const clsTitle =
-        g.clsName ?? (g.cls !== null ? (classMap.get(g.cls)?.name ?? `#${g.cls}`) : g.ruleId);
-      const badge = `${g.ruleId}: ${clsTitle}`;
-      ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
-      const tw = ctx.measureText(badge).width;
-      const pillY = Math.max(frameRect.y1, cr.y1 - 18);
-      ctx.fillStyle = "rgba(8, 51, 68, 0.92)";
-      ctx.fillRect(cr.x1, pillY, tw + 10, 17);
-      ctx.fillStyle = "#67e8f9";
-      ctx.fillText(badge, cr.x1 + 5, pillY + 12);
     }
-    ctx.restore();
-  }
 
-  // Draw committed / pending frame boxes with double-stroke high contrast
-  for (let i = 0; i < boxes.length; i++) {
-    const b = boxes[i]!;
+    ctx.globalAlpha = style.opacity;
+    ctx.setLineDash(dashPattern);
+
+    ctx.strokeStyle = style.focused ? "rgba(0, 0, 0, 0.94)" : "rgba(0, 0, 0, 0.82)";
+    ctx.lineWidth = style.haloLineWidth;
+    ctx.strokeRect(cr.x1, cr.y1, bw, bh);
+
+    ctx.strokeStyle = meta.color;
+    ctx.lineWidth = style.strokeLineWidth;
+    ctx.strokeRect(cr.x1, cr.y1, bw, bh);
+
+    if (style.drawFocusOutline) {
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.85)";
+      ctx.lineWidth = 1.2;
+      ctx.strokeRect(cr.x1 - 1.5, cr.y1 - 1.5, bw + 3, bh + 3);
+    }
+
+    ctx.setLineDash([]);
+
+    // Distinct left/right outer-rim endcap brackets on thin `stu_h_bar` ghost boxes
+    if (meta.isHpBar && bw >= 12) {
+      const capH = Math.max(bh + 4, 8);
+      const capY = (cr.y1 + cr.y2) * 0.5 - capH * 0.5;
+      ctx.fillStyle = meta.color;
+      ctx.fillRect(cr.x1 - 1.5, capY, 2.2, capH);
+      ctx.fillRect(cr.x2 - 0.7, capY, 2.2, capH);
+    }
+
+    ctx.globalAlpha = style.labelOpacity;
+    ctx.font = style.focused
+      ? "700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+      : "600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace";
+    const tw = ctx.measureText(meta.badgeText).width;
+    const pillH = 17;
+    const pillY = Math.max(frameRect.y1, cr.y1 - pillH - 1);
+    ctx.fillStyle = meta.isHpBar
+      ? "rgba(26, 46, 5, 0.94)"
+      : style.focused
+        ? "rgba(9, 14, 26, 0.96)"
+        : "rgba(11, 16, 27, 0.9)";
+    ctx.fillRect(cr.x1, pillY, tw + 13, pillH);
+    ctx.fillStyle = meta.color;
+    ctx.fillRect(cr.x1, pillY, 3.5, pillH);
+    if (style.drawFocusOutline) {
+      ctx.strokeStyle = meta.color;
+      ctx.lineWidth = 1.1;
+      ctx.strokeRect(cr.x1 + 0.5, pillY + 0.5, tw + 12, pillH - 1);
+    }
+    ctx.fillStyle = style.focused ? "#ffffff" : meta.isHpBar ? "#ecfccb" : meta.color;
+    ctx.fillText(meta.badgeText, cr.x1 + 7, pillY + 12);
+    ctx.restore();
+  };
+
+  const drawRealBox = (b: AnnotationBox) => {
     const isSelected = b.id === selectedBoxId;
     const isHovered = b.id === hoveredBoxId;
     const clsInfo = classMap.get(b.cls);
     const isHpBar = isHpBarClassName(clsInfo?.name);
     const color = resolveYoloClassColor(b.cls, clsInfo);
+    const style = resolveRealBoxRenderStyle({
+      boxId: b.id,
+      isSelected,
+      isHovered,
+      isHpBar,
+      focusTarget,
+      totalBoxCount,
+    });
 
     const imgRect =
       activePreviewOverride && activePreviewOverride.boxId === b.id
@@ -306,20 +382,22 @@ function drawSceneCanvas(
     const bw = cr.x2 - cr.x1;
     const bh = cr.y2 - cr.y1;
 
-    if (isSelected || isHovered || isHpBar) {
+    ctx.save();
+    if (style.fillAlpha > 0) {
+      ctx.globalAlpha = style.opacity * style.fillAlpha;
       ctx.fillStyle = color;
-      ctx.globalAlpha = isSelected ? 0.2 : isHovered ? 0.12 : 0.08;
       ctx.fillRect(cr.x1, cr.y1, bw, bh);
-      ctx.globalAlpha = 1;
     }
+
+    ctx.globalAlpha = style.opacity;
 
     // Double-stroke: dark outer halo + vivid inner stroke
     ctx.strokeStyle = "rgba(0, 0, 0, 0.9)";
-    ctx.lineWidth = isSelected ? 4.2 : isHpBar ? 3.4 : 3.2;
+    ctx.lineWidth = style.haloLineWidth;
     ctx.strokeRect(cr.x1, cr.y1, bw, bh);
 
     ctx.strokeStyle = isSelected ? "#ffffff" : color;
-    ctx.lineWidth = isSelected ? 2.2 : isHpBar ? 2.0 : 1.75;
+    ctx.lineWidth = style.strokeLineWidth;
     ctx.strokeRect(cr.x1, cr.y1, bw, bh);
 
     // Distinct left/right outer-rim endcap brackets on thin `stu_h_bar` anchor boxes
@@ -331,19 +409,22 @@ function drawSceneCanvas(
       ctx.fillRect(cr.x2 - 0.7, capY, 2.2, capH);
     }
 
-    if (isSelected) {
-      ctx.strokeStyle = color;
+    if (isSelected || style.drawFocusOutline) {
+      ctx.strokeStyle = isSelected ? color : "rgba(255, 255, 255, 0.78)";
       ctx.lineWidth = 1.25;
       ctx.strokeRect(cr.x1 - 1.5, cr.y1 - 1.5, bw + 3, bh + 3);
     }
 
     // Crisp label pill (with dedicated `[HP]` badge tint for `stu_h_bar`)
+    ctx.globalAlpha = style.labelOpacity;
     const clsName = clsInfo?.name ?? `cls_${b.cls}`;
     const confPct = b.conf < 0.999 ? ` ${Math.round(b.conf * 100)}%` : "";
     const tagText = isHpBar
       ? `[HP] #${b.id} ${clsName}${confPct}`
       : `#${b.id} ${clsName}${confPct}`;
-    ctx.font = "600 11px ui-sans-serif, system-ui, -apple-system, sans-serif";
+    ctx.font = style.focused
+      ? "700 11px ui-sans-serif, system-ui, -apple-system, sans-serif"
+      : "600 11px ui-sans-serif, system-ui, -apple-system, sans-serif";
     const textW = ctx.measureText(tagText).width;
     const pillH = 17;
     const pillY = cr.y1 >= pillH + 2 ? cr.y1 - pillH - 1 : cr.y1 + 1;
@@ -352,11 +433,17 @@ function drawSceneCanvas(
     ctx.fillRect(cr.x1, pillY, textW + 12, pillH);
     ctx.fillStyle = color;
     ctx.fillRect(cr.x1, pillY, 3.5, pillH);
+    if (style.drawFocusOutline) {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.1;
+      ctx.strokeRect(cr.x1 + 0.5, pillY + 0.5, textW + 11, pillH - 1);
+    }
     ctx.fillStyle = isHpBar ? "#ecfccb" : "#f8fafc";
     ctx.fillText(tagText, cr.x1 + 6, pillY + 12.5);
 
     // 8 resize handles on selected box
     if (isSelected) {
+      ctx.globalAlpha = style.opacity;
       const handles = getResizeHandlesForRect(imgRect);
       const handleSize = 7;
       const half = handleSize * 0.5;
@@ -372,6 +459,38 @@ function drawSceneCanvas(
         ctx.strokeRect(hCanvas.x - half, hCanvas.y - half, handleSize, handleSize);
       }
     }
+    ctx.restore();
+  };
+
+  let focusedGhost: { readonly ghost: GhostProposalBox; readonly key: string } | null = null;
+  let focusedRealBox: AnnotationBox | null = null;
+
+  // 1. Draw non-focused AI proposal ghost boxes (per-class dashed colors)
+  for (let i = 0; i < ghostBoxes.length; i++) {
+    const g = ghostBoxes[i]!;
+    const key = getGhostBoxKey(g, i);
+    if (focusTarget?.kind === "ghost" && focusTarget.key === key) {
+      focusedGhost = { ghost: g, key };
+      continue;
+    }
+    drawGhostBox(g, key);
+  }
+
+  // 2. Draw non-focused committed / pending frame boxes
+  for (let i = 0; i < boxes.length; i++) {
+    const b = boxes[i]!;
+    if (focusTarget?.kind === "box" && focusTarget.id === b.id) {
+      focusedRealBox = b;
+      continue;
+    }
+    drawRealBox(b);
+  }
+
+  // 3. Draw focused real or ghost box last so its outline & label stay completely unobstructed
+  if (focusedGhost) {
+    drawGhostBox(focusedGhost.ghost, focusedGhost.key);
+  } else if (focusedRealBox) {
+    drawRealBox(focusedRealBox);
   }
 }
 
@@ -670,10 +789,14 @@ export const CvatAnnotationCanvas = forwardRef<
   targetReadyRef.current = targetReady;
 
   const cursorCanvasRef = useRef<Point2D | null>(null);
+  const ghostBoxesRef = useRef<readonly GhostProposalBox[]>(ghostBoxes);
+  ghostBoxesRef.current = ghostBoxes;
+  const hoveredGhostKeyRef = useRef<string | null>(null);
   const fourPointRef = useRef<Cvat4PointDraft>(fourPointDraft);
   fourPointRef.current = fourPointDraft;
   const twoPointRef = useRef<Cvat2PointDraft>(twoPointDraft);
   twoPointRef.current = twoPointDraft;
+  const hasActiveDraft = fourPointDraft.points.length > 0 || Boolean(twoPointDraft.anchor);
 
   const dragRef = useRef<ActiveCanvasDragGesture | null>(null);
   const previewBoxOverrideRef = useRef<{ readonly boxId: number; readonly rect: PixelRect } | null>(
@@ -746,6 +869,8 @@ export const CvatAnnotationCanvas = forwardRef<
       yoloClasses,
       isShowingTarget ? selectedBoxId : null,
       isShowingTarget ? hoveredBoxId : null,
+      isShowingTarget ? hoveredGhostKeyRef.current : null,
+      isShowingTarget ? hasActiveDraft : false,
       outsideDim,
       isShowingTarget ? previewBoxOverrideRef.current : null
     );
@@ -763,6 +888,7 @@ export const CvatAnnotationCanvas = forwardRef<
     }
   }, [
     frameIdx,
+    hasActiveDraft,
     hoveredBoxId,
     imageHeight,
     imageWidth,
@@ -823,10 +949,13 @@ export const CvatAnnotationCanvas = forwardRef<
   const syncHoverCursor = useCallback(
     (canvasPt: Point2D | null) => {
       const store = useAutoFightAnnotationStore.getState();
+      const activeDraft =
+        store.fourPointDraft.points.length > 0 || Boolean(store.twoPointDraft.anchor);
       const hover = resolveHoverCanvasState({
         canvasPt,
         viewport: viewportRef.current,
         boxes: store.currentBoxes,
+        ghostBoxes: ghostBoxesRef.current,
         imageWidth: store.imageWidth,
         imageHeight: store.imageHeight,
         selectedBoxId: store.selectedBoxId,
@@ -834,10 +963,20 @@ export const CvatAnnotationCanvas = forwardRef<
         drawMode: store.drawMode,
         spaceDown: spaceDownRef.current,
         targetReady: targetReadyRef.current,
+        hasActiveDraft: activeDraft,
       });
       updateCursorCss(hover.cursor);
+      if (hover.updateHover) {
+        if (hover.hoveredBoxId !== store.hoveredBoxId) {
+          store.hoverBox(hover.hoveredBoxId);
+        }
+        if (hover.hoveredGhostKey !== hoveredGhostKeyRef.current) {
+          hoveredGhostKeyRef.current = hover.hoveredGhostKey;
+          scheduleScenePaint();
+        }
+      }
     },
-    [updateCursorCss]
+    [scheduleScenePaint, updateCursorCss]
   );
 
   const setSpacePanHeld = useCallback(
@@ -847,11 +986,15 @@ export const CvatAnnotationCanvas = forwardRef<
       if (dragRef.current !== null) return;
       if (held) {
         updateCursorCss("grab");
+        if (hoveredGhostKeyRef.current !== null) {
+          hoveredGhostKeyRef.current = null;
+          scheduleScenePaint();
+        }
       } else {
         syncHoverCursor(cursorCanvasRef.current);
       }
     },
-    [syncHoverCursor, updateCursorCss]
+    [scheduleScenePaint, syncHoverCursor, updateCursorCss]
   );
 
   const fitViewport = useCallback(() => {
@@ -973,6 +1116,7 @@ export const CvatAnnotationCanvas = forwardRef<
       releaseActivePointerCapture(prevDrag.pointerId);
     }
     previewBoxOverrideRef.current = null;
+    hoveredGhostKeyRef.current = null;
     const { w, h } = surfaceRef.current;
     const fitted = computeFitViewport(w, h, imageWidth, imageHeight, 18);
     viewportRef.current = fitted;
@@ -984,26 +1128,42 @@ export const CvatAnnotationCanvas = forwardRef<
   // Active viewport pan drags stay intact across frame steps (e.g. panning during playback).
   useEffect(() => {
     previewBoxOverrideRef.current = null;
+    const hadGhostHover = hoveredGhostKeyRef.current !== null;
+    hoveredGhostKeyRef.current = null;
     const prevDrag = dragRef.current;
     if (prevDrag) {
       if (prevDrag.kind === "pan") {
         if (prevDrag.clearSelectionOnClick) {
           dragRef.current = { ...prevDrag, clearSelectionOnClick: false };
         }
+        if (hadGhostHover) {
+          scheduleScenePaint();
+        }
         return;
       }
       dragRef.current = null;
       releaseActivePointerCapture(prevDrag.pointerId);
     }
+    if (hadGhostHover) {
+      scheduleScenePaint();
+    }
     syncHoverCursor(cursorCanvasRef.current);
-  }, [drawMode, frameIdx, writerLease, releaseActivePointerCapture, syncHoverCursor]);
+  }, [
+    drawMode,
+    frameIdx,
+    writerLease,
+    releaseActivePointerCapture,
+    scheduleScenePaint,
+    syncHoverCursor,
+  ]);
 
-  // Sync hover cursor when box selection changes (e.g. Escape/Delete while resting on a resize handle).
+  // Re-evaluate hover focus when box selection, draft state, or ghost proposals update
+  // without resetting viewport.
   useEffect(() => {
     if (dragRef.current === null) {
       syncHoverCursor(cursorCanvasRef.current);
     }
-  }, [selectedBoxId, syncHoverCursor]);
+  }, [ghostBoxes, hasActiveDraft, selectedBoxId, syncHoverCursor]);
 
   // Synchronously paint atomic scene before browser composite so transitions never flash.
   useIsomorphicLayoutEffect(() => {
@@ -1017,6 +1177,7 @@ export const CvatAnnotationCanvas = forwardRef<
     targetReady,
     selectedBoxId,
     hoveredBoxId,
+    hasActiveDraft,
     outsideDim,
     yoloClasses,
     paintSceneNow,
@@ -1202,27 +1363,49 @@ export const CvatAnnotationCanvas = forwardRef<
         captureActivePointer(e.currentTarget, e.pointerId);
         dragRef.current = plan.gesture;
         updateCursorCss(plan.cursor);
+        if (hoveredGhostKeyRef.current !== null) {
+          hoveredGhostKeyRef.current = null;
+          scheduleScenePaint();
+        }
         if (plan.markSpacePanned) {
           onSpacePanActivityRef.current?.();
         }
         return;
       case "place_4point":
+        if (hoveredGhostKeyRef.current !== null) {
+          hoveredGhostKeyRef.current = null;
+        }
+        if (hoveredBoxId !== null) {
+          store.hoverBox(null);
+        }
         store.placeFourPointDraftPoint(plan.imagePt);
         return;
       case "complete_2point":
         store.completeTwoPointDraftOnRelease(plan.imagePt);
         return;
       case "begin_2point":
+        if (hoveredGhostKeyRef.current !== null) {
+          hoveredGhostKeyRef.current = null;
+        }
+        if (hoveredBoxId !== null) {
+          store.hoverBox(null);
+        }
         captureActivePointer(e.currentTarget, e.pointerId);
         store.beginTwoPointDraft(plan.imagePt);
         dragRef.current = plan.gesture;
         return;
       case "start_resize":
+        if (hoveredGhostKeyRef.current !== null) {
+          hoveredGhostKeyRef.current = null;
+        }
         captureActivePointer(e.currentTarget, e.pointerId);
         dragRef.current = plan.gesture;
         updateCursorCss(plan.cursor);
         return;
       case "start_move":
+        if (hoveredGhostKeyRef.current !== null) {
+          hoveredGhostKeyRef.current = null;
+        }
         if (plan.selectBoxId !== null) {
           store.selectBox(plan.selectBoxId);
         }
@@ -1301,6 +1484,7 @@ export const CvatAnnotationCanvas = forwardRef<
       canvasPt,
       viewport: viewportRef.current,
       boxes: currentBoxes,
+      ghostBoxes: ghostBoxesRef.current,
       imageWidth,
       imageHeight,
       selectedBoxId,
@@ -1308,10 +1492,17 @@ export const CvatAnnotationCanvas = forwardRef<
       drawMode,
       spaceDown: spaceDownRef.current,
       targetReady: targetReadyRef.current,
+      hasActiveDraft,
     });
     updateCursorCss(hover.cursor);
-    if (hover.updateHover && hover.hoveredBoxId !== hoveredBoxId) {
-      useAutoFightAnnotationStore.getState().hoverBox(hover.hoveredBoxId);
+    if (hover.updateHover) {
+      if (hover.hoveredBoxId !== hoveredBoxId) {
+        useAutoFightAnnotationStore.getState().hoverBox(hover.hoveredBoxId);
+      }
+      if (hover.hoveredGhostKey !== hoveredGhostKeyRef.current) {
+        hoveredGhostKeyRef.current = hover.hoveredGhostKey;
+        scheduleScenePaint();
+      }
     }
     if (drawMode === "4points" || drawMode === "2points") {
       scheduleInteractionPaint();
@@ -1396,6 +1587,10 @@ export const CvatAnnotationCanvas = forwardRef<
     cursorCanvasRef.current = null;
     if (hoveredBoxId !== null) {
       useAutoFightAnnotationStore.getState().hoverBox(null);
+    }
+    if (hoveredGhostKeyRef.current !== null) {
+      hoveredGhostKeyRef.current = null;
+      scheduleScenePaint();
     }
     if (dragRef.current === null) {
       updateCursorCss(resolveIdleCanvasCursor(writerLease, drawMode, spaceDownRef.current));

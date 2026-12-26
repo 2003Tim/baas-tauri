@@ -5,6 +5,7 @@ import {
   STU_H_BAR_COLOR,
   type AnnotationBox,
   type CanvasViewport,
+  type GhostProposalBox,
   type PixelRect,
   type Point2D,
   type ResizeHandle,
@@ -22,28 +23,43 @@ export const RESIZE_HANDLES: readonly ResizeHandle[] = [
   "w",
 ] as const;
 
-const CLASS_PALETTE: readonly string[] = [
-  "#38bdf8",
-  "#34d399",
-  "#f472b6",
-  "#fbbf24",
-  "#a78bfa",
-  "#fb7185",
-  "#2dd4bf",
-  "#f97316",
-  "#60a5fa",
-  "#4ade80",
-  "#e879f9",
-  "#facc15",
+/**
+ * Perceptually separated 14-color dark-UI palette:
+ * - Every pair maintains CIE Lab dE >= 26 and Euclidean RGB >= 60 (no near-duplicate hues)
+ * - Every swatch maintains WCAG AA contrast (>= 4.5:1) on `#0b101b` label pills
+ * - Excludes the lime-green zone around `STU_H_BAR_COLOR` (`#a3e635`, min Lab dE >= 54)
+ */
+export const CLASS_PALETTE: readonly string[] = [
   "#22d3ee",
-  "#f87171",
-  "#818cf8",
-  "#a3e635",
+  "#f97316",
+  "#fbbf24",
+  "#3b82f6",
+  "#a855f7",
+  "#5eead4",
+  "#f472b6",
+  "#0284c7",
+  "#e879f9",
+  "#ef4444",
+  "#c4b5fd",
+  "#fdba74",
+  "#e2e8f0",
+  "#10b981",
 ];
 
 export function classColorForId(clsId: number): string {
   if (!Number.isFinite(clsId) || clsId < 0) return "#94a3b8";
   return CLASS_PALETTE[Math.floor(clsId) % CLASS_PALETTE.length]!;
+}
+
+export function stableStringPaletteColor(key: string): string {
+  const trimmed = key.trim();
+  if (!trimmed) return CLASS_PALETTE[0]!;
+  let hash = 2166136261;
+  for (let i = 0; i < trimmed.length; i++) {
+    hash ^= trimmed.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return CLASS_PALETTE[(hash >>> 0) % CLASS_PALETTE.length]!;
 }
 
 export function isHpBarClassName(name?: string | null): boolean {
@@ -57,6 +73,81 @@ export function resolveYoloClassColor(
   if (clsInfo?.color) return clsInfo.color;
   if (isHpBarClassName(clsInfo?.name)) return STU_H_BAR_COLOR;
   return classColorForId(clsId);
+}
+
+export interface GhostBoxVisualMeta {
+  readonly clsId: number | null;
+  readonly className: string;
+  readonly isHpBar: boolean;
+  readonly color: string;
+  readonly badgeText: string;
+}
+
+export function getGhostBoxKey(ghost: GhostProposalBox, index: number): string {
+  const trimmedName = ghost.clsName?.trim();
+  const clsPart =
+    ghost.cls !== null
+      ? String(ghost.cls)
+      : trimmedName && trimmedName.length > 0
+        ? trimmedName
+        : ghost.ruleId || "unknown";
+  return `${ghost.issueId}:${index}:${clsPart}`;
+}
+
+export function resolveGhostBoxVisualMeta(
+  ghost: GhostProposalBox,
+  classById: ReadonlyMap<number, YoloClassEntry>,
+  classByName?: ReadonlyMap<string, YoloClassEntry>
+): GhostBoxVisualMeta {
+  const byId = ghost.cls !== null ? classById.get(ghost.cls) : undefined;
+  const trimmedName = ghost.clsName?.trim();
+  const byName = !byId && trimmedName && classByName ? classByName.get(trimmedName) : undefined;
+  const clsInfo = byId ?? byName;
+  const clsId = ghost.cls !== null ? ghost.cls : (clsInfo?.id ?? null);
+  const className =
+    trimmedName && trimmedName.length > 0
+      ? trimmedName
+      : (clsInfo?.name ?? (clsId !== null ? `#${clsId}` : ghost.ruleId));
+  const isHpBar = isHpBarClassName(trimmedName) || isHpBarClassName(clsInfo?.name);
+
+  let color: string;
+  if (clsInfo?.color) {
+    color = clsInfo.color;
+  } else if (isHpBar) {
+    color = STU_H_BAR_COLOR;
+  } else if (clsId !== null) {
+    color = resolveYoloClassColor(clsId, clsInfo ?? { name: className });
+  } else if (trimmedName && trimmedName.length > 0) {
+    color = stableStringPaletteColor(trimmedName);
+  } else {
+    color = stableStringPaletteColor(ghost.ruleId || "ghost");
+  }
+
+  const badgeText = isHpBar
+    ? `[HP] ${ghost.ruleId}: ${className}`
+    : `${ghost.ruleId}: ${className}`;
+
+  return {
+    clsId,
+    className,
+    isHpBar,
+    color,
+    badgeText,
+  };
+}
+
+export function resolveGhostBoxColor(
+  ghost: GhostProposalBox,
+  yoloClasses: readonly YoloClassEntry[]
+): string {
+  const classById = new Map<number, YoloClassEntry>();
+  const classByName = new Map<string, YoloClassEntry>();
+  for (let i = 0; i < yoloClasses.length; i++) {
+    const entry = yoloClasses[i]!;
+    classById.set(entry.id, entry);
+    classByName.set(entry.name, entry);
+  }
+  return resolveGhostBoxVisualMeta(ghost, classById, classByName).color;
 }
 
 export function clamp(value: number, min: number, max: number): number {
@@ -631,6 +722,35 @@ export function hitTestBoxesWithCycle(
   }
 
   return hits[0]!.id;
+}
+
+export function hitTestGhostBoxes(
+  ghostBoxes: readonly GhostProposalBox[],
+  imagePoint: Point2D,
+  imageWidth: number,
+  imageHeight: number,
+  tolerancePx = 1.5
+): string | null {
+  if (ghostBoxes.length === 0) return null;
+
+  let bestKey: string | null = null;
+  let bestArea = Number.POSITIVE_INFINITY;
+  let bestOrder = -1;
+
+  for (let i = 0; i < ghostBoxes.length; i++) {
+    const g = ghostBoxes[i]!;
+    const rect = normalizedBoxToPixelRect(g, imageWidth, imageHeight);
+    if (isPointInsideRect(imagePoint, rect, tolerancePx)) {
+      const area = Math.max(1, (rect.x2 - rect.x1) * (rect.y2 - rect.y1));
+      if (area < bestArea || (area === bestArea && i > bestOrder)) {
+        bestArea = area;
+        bestOrder = i;
+        bestKey = getGhostBoxKey(g, i);
+      }
+    }
+  }
+
+  return bestKey;
 }
 
 export function computeBoxIoU(a: PixelRect, b: PixelRect): number {

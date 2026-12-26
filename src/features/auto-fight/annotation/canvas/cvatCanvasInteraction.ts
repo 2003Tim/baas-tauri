@@ -1,7 +1,9 @@
 import {
   canvasToImagePoint,
   cursorForResizeHandle,
+  getGhostBoxKey,
   hitTestBoxesWithCycle,
+  hitTestGhostBoxes,
   hitTestResizeHandle,
   normalizedBoxToPixelRect,
   panViewport,
@@ -10,6 +12,7 @@ import type {
   AnnotationBox,
   CanvasViewport,
   CvatDrawMode,
+  GhostProposalBox,
   PixelRect,
   Point2D,
   ResizeHandle,
@@ -17,6 +20,7 @@ import type {
 } from "@/features/auto-fight/annotation/types";
 
 export const SELECT_BLANK_PAN_THRESHOLD_PX = 2;
+export const DIMMED_NON_FOCUS_OPACITY = 0.3;
 
 export type PanGestureSource = "middle" | "space" | "readonly" | "select_blank";
 
@@ -62,6 +66,7 @@ export interface HoverCanvasInput {
   readonly canvasPt: Point2D | null;
   readonly viewport: CanvasViewport;
   readonly boxes: readonly AnnotationBox[];
+  readonly ghostBoxes?: readonly GhostProposalBox[];
   readonly imageWidth: number;
   readonly imageHeight: number;
   readonly selectedBoxId: number | null;
@@ -69,12 +74,39 @@ export interface HoverCanvasInput {
   readonly drawMode: CvatDrawMode;
   readonly spaceDown: boolean;
   readonly targetReady: boolean;
+  readonly hasActiveDraft?: boolean;
 }
 
 export interface HoverCanvasResult {
   readonly cursor: string;
   readonly hoveredBoxId: number | null;
+  readonly hoveredGhostKey: string | null;
   readonly updateHover: boolean;
+}
+
+export type CanvasFocusTarget =
+  | { readonly kind: "box"; readonly id: number }
+  | { readonly kind: "ghost"; readonly key: string }
+  | null;
+
+export interface CanvasFocusInput {
+  readonly boxes: readonly AnnotationBox[];
+  readonly ghostBoxes: readonly GhostProposalBox[];
+  readonly selectedBoxId: number | null;
+  readonly hoveredBoxId: number | null;
+  readonly hoveredGhostKey: string | null;
+  readonly hasActiveDraft?: boolean;
+}
+
+export interface OverlayRenderStyle {
+  readonly focused: boolean;
+  readonly dimmed: boolean;
+  readonly opacity: number;
+  readonly labelOpacity: number;
+  readonly haloLineWidth: number;
+  readonly strokeLineWidth: number;
+  readonly fillAlpha: number;
+  readonly drawFocusOutline: boolean;
 }
 
 export interface CanvasPointerDownInput {
@@ -143,6 +175,7 @@ export function resolveHoverCanvasState(input: HoverCanvasInput): HoverCanvasRes
     canvasPt,
     viewport,
     boxes,
+    ghostBoxes = [],
     imageWidth,
     imageHeight,
     selectedBoxId,
@@ -150,27 +183,60 @@ export function resolveHoverCanvasState(input: HoverCanvasInput): HoverCanvasRes
     drawMode,
     spaceDown,
     targetReady,
+    hasActiveDraft = false,
   } = input;
 
   if (spaceDown) {
-    return { cursor: "grab", hoveredBoxId: null, updateHover: false };
+    return { cursor: "grab", hoveredBoxId: null, hoveredGhostKey: null, updateHover: false };
   }
 
   if (writerLease !== "ui") {
     if (!targetReady || !canvasPt) {
-      return { cursor: "grab", hoveredBoxId: null, updateHover: false };
+      return { cursor: "grab", hoveredBoxId: null, hoveredGhostKey: null, updateHover: false };
     }
     const imgPt = canvasToImagePoint(canvasPt.x, canvasPt.y, viewport);
     const hoverHit = hitTestBoxesWithCycle(boxes, imgPt, imageWidth, imageHeight, null);
-    return { cursor: "grab", hoveredBoxId: hoverHit, updateHover: true };
+    const ghostHit =
+      hoverHit === null ? hitTestGhostBoxes(ghostBoxes, imgPt, imageWidth, imageHeight) : null;
+    return {
+      cursor: "grab",
+      hoveredBoxId: hoverHit,
+      hoveredGhostKey: ghostHit,
+      updateHover: true,
+    };
   }
 
   if (drawMode !== "select") {
-    return { cursor: "crosshair", hoveredBoxId: null, updateHover: false };
+    if (hasActiveDraft) {
+      return {
+        cursor: "crosshair",
+        hoveredBoxId: null,
+        hoveredGhostKey: null,
+        updateHover: true,
+      };
+    }
+    if (!targetReady || !canvasPt) {
+      return {
+        cursor: "crosshair",
+        hoveredBoxId: null,
+        hoveredGhostKey: null,
+        updateHover: false,
+      };
+    }
+    const imgPt = canvasToImagePoint(canvasPt.x, canvasPt.y, viewport);
+    const hoverHit = hitTestBoxesWithCycle(boxes, imgPt, imageWidth, imageHeight, null);
+    const ghostHit =
+      hoverHit === null ? hitTestGhostBoxes(ghostBoxes, imgPt, imageWidth, imageHeight) : null;
+    return {
+      cursor: "crosshair",
+      hoveredBoxId: hoverHit,
+      hoveredGhostKey: ghostHit,
+      updateHover: true,
+    };
   }
 
   if (!targetReady || !canvasPt) {
-    return { cursor: "grab", hoveredBoxId: null, updateHover: false };
+    return { cursor: "grab", hoveredBoxId: null, hoveredGhostKey: null, updateHover: false };
   }
 
   const imgPt = canvasToImagePoint(canvasPt.x, canvasPt.y, viewport);
@@ -183,6 +249,7 @@ export function resolveHoverCanvasState(input: HoverCanvasInput): HoverCanvasRes
         return {
           cursor: cursorForResizeHandle(handle),
           hoveredBoxId: selectedBoxId,
+          hoveredGhostKey: null,
           updateHover: false,
         };
       }
@@ -190,10 +257,153 @@ export function resolveHoverCanvasState(input: HoverCanvasInput): HoverCanvasRes
   }
 
   const hoverHit = hitTestBoxesWithCycle(boxes, imgPt, imageWidth, imageHeight, null);
+  if (hoverHit !== null) {
+    return {
+      cursor: "move",
+      hoveredBoxId: hoverHit,
+      hoveredGhostKey: null,
+      updateHover: true,
+    };
+  }
+
+  const ghostHit = hitTestGhostBoxes(ghostBoxes, imgPt, imageWidth, imageHeight);
   return {
-    cursor: hoverHit !== null ? "move" : "grab",
-    hoveredBoxId: hoverHit,
+    cursor: "grab",
+    hoveredBoxId: null,
+    hoveredGhostKey: ghostHit,
     updateHover: true,
+  };
+}
+
+export function resolveCanvasFocusTarget(input: CanvasFocusInput): CanvasFocusTarget {
+  const {
+    boxes,
+    ghostBoxes,
+    selectedBoxId,
+    hoveredBoxId,
+    hoveredGhostKey,
+    hasActiveDraft = false,
+  } = input;
+
+  if (hasActiveDraft) {
+    return null;
+  }
+
+  if (selectedBoxId !== null && boxes.some((b) => b.id === selectedBoxId)) {
+    return { kind: "box", id: selectedBoxId };
+  }
+
+  if (hoveredBoxId !== null && boxes.some((b) => b.id === hoveredBoxId)) {
+    return { kind: "box", id: hoveredBoxId };
+  }
+
+  if (hoveredGhostKey !== null) {
+    for (let i = 0; i < ghostBoxes.length; i++) {
+      if (getGhostBoxKey(ghostBoxes[i]!, i) === hoveredGhostKey) {
+        return { kind: "ghost", key: hoveredGhostKey };
+      }
+    }
+  }
+
+  return null;
+}
+
+export function resolveRealBoxRenderStyle(params: {
+  readonly boxId: number;
+  readonly isSelected: boolean;
+  readonly isHovered: boolean;
+  readonly isHpBar: boolean;
+  readonly focusTarget: CanvasFocusTarget;
+  readonly totalBoxCount: number;
+}): OverlayRenderStyle {
+  const { boxId, isSelected, isHovered, isHpBar, focusTarget, totalBoxCount } = params;
+  const isFocused = focusTarget !== null && focusTarget.kind === "box" && focusTarget.id === boxId;
+  const isDimmed = focusTarget !== null && !isFocused && totalBoxCount > 1;
+
+  if (isDimmed) {
+    return {
+      focused: false,
+      dimmed: true,
+      opacity: DIMMED_NON_FOCUS_OPACITY,
+      labelOpacity: DIMMED_NON_FOCUS_OPACITY,
+      haloLineWidth: isHpBar ? 3.0 : 2.8,
+      strokeLineWidth: isHpBar ? 1.8 : 1.5,
+      fillAlpha: 0,
+      drawFocusOutline: false,
+    };
+  }
+
+  if (isFocused) {
+    return {
+      focused: true,
+      dimmed: false,
+      opacity: 1,
+      labelOpacity: 1,
+      haloLineWidth: isSelected ? 4.8 : 4.6,
+      strokeLineWidth: isSelected ? 2.6 : 2.5,
+      fillAlpha: isSelected ? 0.2 : 0.16,
+      drawFocusOutline: true,
+    };
+  }
+
+  return {
+    focused: false,
+    dimmed: false,
+    opacity: 1,
+    labelOpacity: 1,
+    haloLineWidth: isHpBar ? 3.4 : 3.2,
+    strokeLineWidth: isHpBar ? 2.0 : 1.75,
+    fillAlpha: isSelected ? 0.2 : isHovered ? 0.12 : isHpBar ? 0.08 : 0,
+    drawFocusOutline: false,
+  };
+}
+
+export function resolveGhostBoxRenderStyle(params: {
+  readonly ghostKey: string;
+  readonly isHpBar: boolean;
+  readonly focusTarget: CanvasFocusTarget;
+  readonly totalBoxCount: number;
+}): OverlayRenderStyle {
+  const { ghostKey, isHpBar, focusTarget, totalBoxCount } = params;
+  const isFocused =
+    focusTarget !== null && focusTarget.kind === "ghost" && focusTarget.key === ghostKey;
+  const isDimmed = focusTarget !== null && !isFocused && totalBoxCount > 1;
+
+  if (isDimmed) {
+    return {
+      focused: false,
+      dimmed: true,
+      opacity: DIMMED_NON_FOCUS_OPACITY,
+      labelOpacity: DIMMED_NON_FOCUS_OPACITY,
+      haloLineWidth: 2.8,
+      strokeLineWidth: 1.5,
+      fillAlpha: 0.04,
+      drawFocusOutline: false,
+    };
+  }
+
+  if (isFocused) {
+    return {
+      focused: true,
+      dimmed: false,
+      opacity: 1,
+      labelOpacity: 1,
+      haloLineWidth: isHpBar ? 4.6 : 4.8,
+      strokeLineWidth: isHpBar ? 2.6 : 2.8,
+      fillAlpha: 0.16,
+      drawFocusOutline: true,
+    };
+  }
+
+  return {
+    focused: false,
+    dimmed: false,
+    opacity: 1,
+    labelOpacity: 1,
+    haloLineWidth: isHpBar ? 3.4 : 3.2,
+    strokeLineWidth: isHpBar ? 2.0 : 1.8,
+    fillAlpha: 0.08,
+    drawFocusOutline: false,
   };
 }
 
