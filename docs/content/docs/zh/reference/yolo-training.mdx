@@ -1,0 +1,346 @@
+---
+title: BAAS YOLO 模型训练、Slurm 编排与量化评估规范
+description: BAAS 自动战斗细粒度生产模型与离线预标注粗定位模型的双轨选型、640×384 矩形优化、ModelScope 数据体检可视化、2.5D 增强配方、Slurm 多卡编排、多方式量化对比及 G0–G5 发布验收标准。
+---
+
+本页定义 **BAAS 自动战斗 YOLO 目标检测**（生产细粒度多类识别与离线预标注粗定位双轨）从 ModelScope 数据冻结体检、双轨增强训练、Slurm 集群排队编排、Loss 健康诊断、多方式量化评估到 `BAAS_Cpp` / `BAAS_resource` 交付验收的完整工程规范。关于底层数据集单一事实源与标注规则，见[BAAS YOLO 数据集规则](./yolo-dataset-rules)；关于录制器与 ROS 2 MCAP 工具链，见[战斗数据录制器与 ROS 2 MCAP 工具链](./battle-recorder)；关于运行时双层血条锚定追踪与退场判定，见[自动战斗与识别开发](./auto-fight-dev)；关于 C++ 执行上下文与 Slim ORT 边界，见[BAAS_Cpp 架构与执行上下文规范](./cpp-architecture)。
+
+<Callout type="warn" title="六条不可违反的训练与验收铁律">
+  1. **ModelScope 版本锁定与训前自动体检留档**：一切训练数据必须来自 **ModelScope `Pur1fy/BAAS-Dataset`** 的固定 commit SHA / tag；开训前必须通过 Stage 0 自动化完整性校验（坏图/越界框/跨集泄漏自动阻断）并同步生成 **4 张抽样可视化体检图**归档供随时查阅（**不强制暂停等待人工签收**，程序校验通过即可经 Slurm `--dependency=afterok` 自动拉起 GPU 训练）。
+  2. **双轨模型与增强严格解耦**：生产细粒度多类模型与离线预标注 `student` 粗定位模型必须分轨导出、分轨增强（保色相 vs 强脱敏）、分轨验收；离线粗定位模型**永久不进入** `BAAS_Cpp/resources.lock.json` 端侧生产锁。
+  3. **`640×384` 输入与预处理几何 1:1 对齐**：`1280×720`（16:9）输入优化为 `640×384` 时，训练导出端 LetterBox 与 `BAAS_yolo.cpp` 预处理几何必须在 G3 Parity 门禁中逐像素对齐，消除 12 px（原图 24 px）纵向坐标漂移。
+  4. **Slurm 算力最大化与防 IOPS 踩踏**：轻量模型（`n/s`）优先 **1 卡/作业 × Job Array 水平并发**而非小模型多卡 DDP；数据统一打包并在计算节点本地 `$SLURM_TMPDIR` 或 RAM 解压缓存，严禁多作业直读 NFS/Lustre 小文件；CPU 体检/量化作业一律提交 CPU 分区，不占训练 GPU。
+  5. **不可变 `RunSpec` 与零静默降级**：每次运行落地独立自描述目录（`run.yaml` + `status.json` + 全量曲线与产物），配置抢占 `USR1` 优雅续训；遇到 OOM、算子不支持或门禁失败必须明确中止并报错，**严禁静默缩减 `batch`、`imgsz`、精度或回退后端**。
+  6. **自动化止于本地候选（`Local Candidate`）**：任何模型与量化变体必须通过 **G0–G5 Fail-Closed 门禁**与 Slim ORT 算子审计；向 `BAAS_resource` 发版与更新 `resources.lock.json` 必须由人工显式触发。
+</Callout>
+
+---
+
+## 1. 双轨模型矩阵与两轮漏斗筛选策略
+
+BAAS 自动战斗面对**常规近景 Q 版小人（`~82×123 px`）**、**总力战/决战远景小小人（`25–35 × 36–50 px`）**、**同底模换装细粒度区分**（如 `Ui` / `Ui (Swimsuit)`）以及**超薄血条锚点 `#12 stu_h_bar`（`45–74 × 5–10 px`）**，且需兼顾 **Windows CPU 4T（大众主力，Slim ORT `1.32.0-slim1`）**、**CUDA / TensorRT（高配）** 与后续 **INT8 量化**。
+
+因此选模必须以 **精度与难例召回 × 端侧延迟 × 量化抗掉点与 Slim ORT 代价** 的三维帕累托前沿为准，按「第 1 轮直接开跑 → 看短板再触发第 2 轮」的两轮漏斗推进：
+
+| 场景轨道 | 第 1 轮直接开跑 | 第 2 轮加测（看短板决定） | 定位、约束与评测重点 |
+| --- | --- | --- | --- |
+| **轨道 A：BAAS 全角色生产**<br />（`640×384`，具体学生 + 条件联合 `#12 stu_h_bar`） | **`YOLO26n`**、**`YOLO26s`**（原生 `end2end=True`）<br />+ **`YOLO11s`**（叠条/密集重叠对照） | **`YOLO26n-p2`**、**`YOLO26s-p2`**<br />（仅当远景血条或 `25×36 px` 小人召回/边缘精度不够时） | • `YOLO26n/s` 去除 DFL（`reg_max=1`），对 CPU 解码与 INT8 量化友好；<br />• `YOLO11s`（一对多 + `GROUP_NMS`）专门对照 `YOLO26`（一对一 NMS-Free）在**前排贴身叠条（`dx=4–18 px, dy=5–7 px`）与密集重叠**时的次目标存活率；<br />• 同一份第 1 轮权重顺带导出 `640×640` vs `640×384` 两份 ONNX 完成零额外训练成本的尺寸 A/B 裁决；<br />• 若 `YOLO26` 胜出，再统一升级 `BAAS_yolo.cpp` 6 列解码并重扫 `required_operators.config`。 |
+| **轨道 B：标注器 `person detect`**<br />（`0: student` [+ 条件联合 `1: stu_h_bar`]，离线预标注专用） | **`YOLO26m`** + **`YOLO26m-p2`** | **`YOLO12m`**、**`RT-DETR-l`**<br />（攻密集遮挡/最高召回）；<br />极冷启动期临时试 **`YOLOE-26m` Visual Prompt** | • 严格遵循 [BAAS YOLO 数据集规则 §8](./yolo-dataset-rules)：仅离线服务标注工作台 `YoloModelManager` `tier_b`，不进端侧、不卡 CPU 延迟；<br />• 强制启用**强 HSV/灰度/通道重排外观脱敏**，并以 **Unseen-Student Holdout（未见学生留出集）** 验收召回率与框 IoU；<br />• `RT-DETR-l` 采用正方形 `imgsz=640` + `AdamW`（`lr0=1e-4`），必要时分配同节点 2 卡 DDP；<br />• **`YOLOE-26m` Visual Prompt**（`YOLOEVPDetectPredictor`）为零训练视觉提示推理工具，**不进 Slurm 监督训练队列**，仅在 Unseen Holdout 上同台对标召回率，待 `YOLO26m` 超过后退役。 |
+
+- **明确排除出端侧生产主线的模型**：`m / l / x` 大尺度模型（仅限轨道 B 离线预标或后续作为 `distill_model` 蒸馏教师）、`YOLO12`（CPU 端 Area Attention 访存开销偏高）与 `RT-DETR`（CPU 延迟与 Slim ORT 算子膨胀过大）。
+
+---
+
+## 2. 模型输入输出契约与 `640×384` 优化
+
+### 2.1 输入输出张量与元数据契约
+
+| 契约项 | `YOLOv8 / YOLO11`（现网兼容） | `YOLO26`（`end2end=True`，新一代主力候选） | `BAAS_Cpp` / 标注器兼容状态 |
+| --- | --- | --- | --- |
+| **输入张量** | `[1, 3, H, W]`，RGB，`[0, 1]` 归一化，`FP32`（CUDA 可选 `FP16`） | 同左（目标静帧矩形 `[1, 3, 384, 640]`） | 需统一将 `BAAS_yolo.cpp` 从正方形 `640×640` 扩展为显式 `(H=384, W=640)` |
+| **输出张量** | `[1, 4 + nc, N]`（`640×640` 下 `N = 8400`；`640×384` 下 `N = 5040`），外接 `GROUP_NMS` / `WHOLE_NMS` | `[1, max_det, 6]`（`x1, y1, x2, y2, conf, cls`，内置端到端去重） | 标注端 `YoloModelManager` **已支持**两类输出头；`BAAS_yolo.cpp` 目前仅解 `[1, 4 + nc, N]`，上线 `YOLO26` 前需补 6 列解码器并重扫 Slim ORT（核查 `TopK` 等算子） |
+| **类别表 `data.yaml`** | 紧凑 `0..K-1` 规范英文类名（SchaleDB `en_name`） | 同左，并同步内嵌 ONNX `custom_metadata_map["names"]` | 严格保持行序兼容 `BAAS_Yolo_v8::_init_yaml()` 与 `tools/auto_fight_workflow/generate_resources.py` `classes_from_yaml()`，绝不破坏存量轴文件角色名 |
+
+### 2.2 为什么采用 `640×384`（16:9 矩形输入）？
+
+BAAS 全部无损战斗截图均为 **`1280×720`（16:9）**。等比缩放到宽 `640` 后，真实游戏画面仅为 **`640×360`**：
+
+| 输入方案 | 有效游戏画面 | 无效填充黑/灰边 | 有效像素占比 | P3–P5 总 Anchor 数（P2 另计） | 相对 `640×640` 算力与延迟变化 |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| 旧版 **`640×640`** | `640×360` | 底部 `280 px` | `56.25%`（**`43.75%` 浪费**） | `8,400` | 基线（`1.00×`） |
+| 新版 **`640×384`**（`384 = 12×32`） | **`640×360`（完全一致）** | 上下共 `24 px` | **`93.75%`**（仅 `6.25%`） | **`5,040`（`-40%`）** | 理论与实测前向计算量/延迟降低 **`~38%–40%`** |
+
+### 2.3 两条源码级避坑规范（`ultralytics 8.4.135` & `BAAS_yolo.cpp`）
+
+1. **Ultralytics 训练与导出分离约束**（核实自 `ultralytics/engine/trainer.py` 与 `data/dataset.py`）：
+   - `mode=train` 的 `imgsz` 仅接受 1D 标量（`imgsz=640`），不可传 `[384, 640]`；
+   - 训练期若设 `rect=True`，会**自动关闭 `mosaic`/`mixup`/`cutmix`**，且**与多卡 DDP 不兼容**（`trainer.py` 会静默强制置 `rect=False`）；
+   - `mode=val` 默认开启 `rect=True`（16:9 图自动按 `384×640` 评估），`mode=export` 原生支持 **`imgsz=[384, 640]`** 导出静态 `[1, 3, 384, 640]` ONNX。
+   - **标准落地流程**：主训练统一用 `imgsz=640, rect=False`（保留完整 Mosaic 且支持多卡）→ 末段 `close_mosaic` 收敛（可选单卡 10–15 ep 低 lr `rect=True, mosaic=0.0` 域对齐微调）→ 导出静态 `imgsz=[384, 640]` ONNX。
+2. **预处理几何 1:1 对齐红线**：
+   - 现有 `BAAS_yolo.cpp` 采用**左上角 `(0, 0)` 补黑边（`0`）**，而 Ultralytics 默认采用**居中 `114` 灰边 LetterBox**（在 `640×384` 上上下各 `pad_y = 12 px`，映射回 `1280×720` 即 **`24 px` 纵向偏移**）。
+   - 评测脚本（`BAAS_Cpp/tools/quantization/evaluators.py`）与最终升级后的 `BAAS_yolo.cpp` 必须锁定完全一致的缩放与填充几何，并在 **G3 Export Parity** 中验证最大坐标偏差达标。
+3. **A/B 切换判据**：第 1 轮将同一份 `.pt` 分别导出 `640×640` 与 `640×384`（叠加末段 `rect` 微调对照），在固定黄金集上比对——只要 `mAP@50` 与远景/血条召回掉点 **`≤ 0.3%`** 且 CPU 4T 实测提速 **`≥ 30%`**，即正式拍板全线切换 `640×384`。
+
+---
+
+## 3. Stage 0：ModelScope 数据下载、加载自检与抽样可视化归档
+
+每次正式实验开始前，必须在 **CPU 节点**执行独立的 **Stage 0（数据校验与归档）**。该阶段执行**全自动完整性检查**（发现坏图、越界框或跨集泄漏立即失败阻断），并**自动生成 4 张抽样可视化体检图随实验归档以供后续查阅**——**不强制暂停等待人工签收**，自动化校验通过后即可经 Slurm `--dependency=afterok` 直接放行后续 GPU 训练作业。
+
+### 3.1 ModelScope 版本锁定与双轨导出
+
+1. **不可变数据源锁定**：从唯一主仓 **ModelScope `Pur1fy/BAAS-Dataset`** 拉取（复用 `BAAS_Cpp/apps/tools/battle_recorder/python/baas_annotator/ms_sync.py` 国内直连免代理配置），在 `run.yaml` 中写死**精确 commit SHA 或发布 tag**（严禁仅填可变分支名 `master`），拉取完成后逐会话比对 `labels.pb` 的 SHA-256 与 `manifest.parquet` 一致。
+2. **双轨流式导出与黄金评测集隔离**：
+   - **轨道 A（生产细粒度）**：运行 `export_yolo_split.py --only-verified --min-boxes 50 --excluded-box-policy drop_frame --val-ratio 0.15`，生成紧凑 `0..K-1` `data.yaml` 与 `export_manifest.json`（详情见[BAAS YOLO 数据集规则 §3–§4](./yolo-dataset-rules)）。
+   - **轨道 B（标注器 `student` 粗定位）**：按 [BAAS YOLO 数据集规则 §8](./yolo-dataset-rules) 由同一份 `.mcap + labels.pb` 真源派生导出——SchaleDB 白名单学生零长尾门槛合并为 `0: student`，仅在所选样本全量血条补齐（`frames_missing_hp_bars_with_chars == 0`）时联合 `1: stu_h_bar`；Boss/T.S. 载具/机制物去框留图作负样本；**严禁直接对原始多类表开 `single_cls=True`**，严禁喂入局部漏标帧。
+   - **独立留出集冻结**：按 Boss/关卡会话级别独立切出 **Golden Eval Set**（生产轨道）与 **Unseen-Student Holdout**（标注器轨道，留出训练集完全未出现过的学生会话），永久不参与训练和早停选模。
+3. **打包防集群 IOPS 踩踏**：将导出后的目录打为只读归档 `dataset_<sha>_<track>.tar` 存入共享盘，训练节点启动时自动解压到局部高速盘 `$SLURM_TMPDIR`（或节点内存充足时开启 `cache=ram`），彻底避免多卡并发读 NFS/Lustre 数万个小文件拖垮集群存储。
+
+### 3.2 加载自检与 4 张必出抽样可视化体检图
+
+Stage 0 必须跑通真实 PyTorch DataLoader 迭代校验并落盘以下 5 份审计产物到 `stage0_data_audit/`：
+
+| 产物文件 | 核查内容与通过标准 |
+| --- | --- |
+| `data_integrity_report.json` | 100% 图像可无损解码、分辨率恒为 `1280×720`、全部标注坐标有限且在 `[0, 1]`、train/val/golden **0 跨会话/邻帧泄漏**、类别名与 `export_manifest.json` 哈希一致 |
+| `01_raw_gt_grid.png` | 按场景分层抽样（常规近景、总力战远景、换装 Alt、密集叠人、Boss 同框）渲染原图与 GT 框+类名，肉眼确认“紧贴可见轮廓（包含可见光环、头发、躯干/鞋底及可见手持武器与伸出枪管），严格排除血条（`stu_h_bar`）、UI 表情气泡、伤害数字、地面投影、枪火/技能粒子与邻近队友” |
+| `02_negatives_and_extremes.png` | 抽样展示全部/代表性 `0` 框纯负样本（2D EX 动画）、浓烟仅血条帧，以及宽/高最小与最大 Top-N 极值框，严防假阴性污染与异常误触微框 |
+| `03_dataloader_aug_batch.png` | 直接从真实训练 DataLoader 拉出 2 个增强后 Batch（反归一化渲染），**核验模型实际看到的 Mosaic、缩放、EX 暗屏、微遮挡及轨道 B 脱敏画面与 GT 框完全贴合无错位** |
+| `04_class_and_box_stats.png` | 各类别框数/帧数分布柱状图、框宽高像素分布散点图（重点确认远景 `25×36 px` 与血条 `45–74 × 5–10 px` 占比）及中心点热力图 |
+
+---
+
+## 4. 2.5D 战斗场景双轨数据增强配方
+
+针对《蔚蓝档案》固定 2.5D 相机视角、3× 镜头缩放跨度、EX 提牌暗屏压暗（`V ≈ 90–95`）与同底模换装特征，结合本地 `ultralytics 8.4.135` 源码核实，所有训练任务必须遵守以下增强规范。
+
+### 4.1 五条增强硬避坑铁律
+
+1. **禁止几何倒置与倾斜**：`flipud=0.0`、`degrees=0.0`、`shear=0.0`、`perspective=0.0`。战斗画面不会上下颠倒或大角度旋转；尤其含超薄水平血条 `#12 stu_h_bar`（`60×6 px`）时，微小旋转即会导致轴对齐外接框虚胖近一倍，直接摧毁叠条 `GROUP_NMS` 存活率。
+2. **禁止 `cutmix`（`cutmix=0.0`）**：随机硬裁贴块会截断细长血条与角色躯干，破坏“完整 `[左白框..右白框]` 外框”标注定义。
+3. **显式锁定 `scale=(min, max)` 下限**：`ultralytics 8.4.135` 的 `RandomPerspective` 支持显式元组 `scale=(min, max)`。默认 `scale=0.5` 会把远景小人（`25×36 px`）与血条（`6 px` 高）压缩至亚像素噪声；纯角色阶段下限不低于 `0.55–0.60`，**联合 `#12 stu_h_bar` 时下限收紧至 `0.75`**。
+4. **避开 2 个在检测任务中静默失效的参数**：在 `ultralytics 8.4.135` 中，`erasing` 仅对分类（`classify_transforms`）生效，`copy_paste` 仅对 `segment / obb`（需多边形掩码）生效；检测任务的暗屏压暗、模糊、局部微遮挡与灰度/通道打乱必须通过原生支持的 **`augmentations=[...]`（Albumentations）** 传入。
+5. **EX 提牌暗屏必须使用乘法亮度缩放**：`A.RandomBrightnessContrast` 默认的加法减亮度（`brightness_by_max=True`）会将暗部角色像素截断为死黑 `0`；必须使用 **`A.ColorJitter(brightness=(0.42, 1.15), ...)`** 或 `A.RandomBrightnessContrast(..., brightness_by_max=False)` 执行乘法缩放，还原 Unity 子弹时间暗屏层次。
+
+### 4.2 双轨参数对照表（写入 `run.yaml`）
+
+| 参数 | 轨道 A：生产细粒度<br />（纯角色 / 联合血条） | 轨道 B：标注器 `student` 粗定位<br />（纯 `student` / 联合血条） | 作用说明 |
+| --- | --- | --- | --- |
+| `mosaic` | `1.0` | `1.0` | 混拼不同关卡与队伍，打破固定 6 人配队共现记忆 |
+| `close_mosaic` | `15`（100–150 ep 时 `15–20`） | `15–20` | 末段回归真实 16:9 全局画面布局收敛 |
+| `mixup` | `0.0`（重过拟合第 2 轮试 `0.05`） | `0.10` | 轨道 A 防重影伤换装边界；轨道 B 轻度模拟特效叠层 |
+| `cutmix` | `0.0` | `0.0` | 严防切碎血条与角色框 |
+| `fliplr` / `flipud` | `0.5` / `0.0` | `0.5` / `0.0` | 角色朝向与对称血条外框合法左右翻转，永不上下翻转 |
+| `degrees / shear / perspective` | `0.0 / 0.0 / 0.0` | `0.0 / 0.0 / 0.0` | 2.5D 固定视角，保护超薄水平血条外接框几何 |
+| `translate` | `0.10` | `0.15` | 模拟战斗卷轴镜头平移 |
+| `scale` | 纯角色 `(0.60, 1.35)`<br />含血条 **`(0.75, 1.25)`** | 纯 `student` `(0.55, 1.40)`<br />含血条 **`(0.75, 1.25)`** | 覆盖近景↔远景跨度，同时保护远景小人与血条不缩没 |
+| `hsv_h`（色相） | **`0.008`**（极窄，保色相） | **`0.20 ~ 0.30`**（强旋转，毁配色） | 轨道 A 保护发色/换装区分；轨道 B 彻底外观脱敏 |
+| `hsv_s` / `hsv_v` | `0.40` / `0.45` | `0.70` / `0.55` | 覆盖爆炸白光泛白与明度波动 |
+| `bgr`（通道反转） | **`0.0`** | **`0.15`** | 轨道 B 进一步打碎红/蓝系颜色依赖 |
+| `cls_pw`（长尾类权重） | 第 1 轮 `0.0`；第 2 轮长尾掉点试 `0.25–0.35` | `0.0`（血条失衡时试 `0.2`） | 缓解 50 框长尾学生被高频热角淹没 |
+
+### 4.3 定制 Albumentations 管线（`augmentations=[...]`）
+
+```python
+import albumentations as A
+
+# 轨道 A：生产细粒度（保色相 + 乘法 EX 单向暗屏 + 极轻拖影 + ≤20px 受控小遮挡）
+track_a_albu = [
+    A.ColorJitter(brightness=(0.42, 1.15), contrast=(0.82, 1.18), saturation=(0.75, 1.20), hue=0.0, p=0.30),
+    A.RandomGamma(gamma_limit=(75, 150), p=0.15),
+    A.OneOf([
+        A.MotionBlur(blur_limit=(3, 5), p=1.0),
+        A.GaussianBlur(blur_limit=(3, 5), p=1.0),
+    ], p=0.08),
+    # 洞口严格 ≤20px（模拟 Buff 图标/弹幕火花），绝不整块覆盖远景小人或整条血条
+    A.CoarseDropout(
+        num_holes_range=(1, 3),
+        hole_height_range=(8, 20),
+        hole_width_range=(8, 20),
+        fill=114,
+        p=0.15,
+    ),
+]
+
+# 轨道 B：离线标注器 student 粗定位（强外观脱敏：随机灰度 + 通道重排 + 更强明暗/遮挡）
+track_b_albu = [
+    A.ColorJitter(brightness=(0.40, 1.20), contrast=(0.75, 1.25), saturation=(0.50, 1.50), hue=0.25, p=0.35),
+    A.RandomGamma(gamma_limit=(70, 160), p=0.20),
+    A.ToGray(p=0.15),
+    A.ChannelShuffle(p=0.15),
+    A.OneOf([
+        A.MotionBlur(blur_limit=(3, 5), p=1.0),
+        A.GaussianBlur(blur_limit=(3, 5), p=1.0),
+    ], p=0.10),
+    A.CoarseDropout(
+        num_holes_range=(1, 4),
+        hole_height_range=(8, 24),
+        hole_width_range=(8, 24),
+        fill=114,
+        p=0.20,
+    ),
+]
+```
+
+- **在线增强与离线血条合成的边界**：开启 `#12 stu_h_bar` 联合训练时，纯白大盾、灰血、威压段、图标竖切以及无标签干扰条（`~92 px` 金框虎丸坦克条、机制灯笼条）由离线程序化血条合成器在 Stage 0 注入训练数据（详见[BAAS YOLO 数据集规则 §7](./yolo-dataset-rules)），不靠在线增强硬凑；第 2 轮若远景小人或超薄血条回归偏移偏大，叠加 **`0.5 CIoU + 0.5 NWD`** 回归损失消融（零新增算子，100% 兼容 Slim ORT）。
+
+---
+
+## 5. Slurm 排队编排、多卡算力最大化与不可变 Run 归档
+
+### 5.1 五阶段 Slurm 依赖流水线（DAG）
+
+```mermaid
+flowchart TD
+  S0["Stage 0 · CPU 分区<br/>ModelScope 锁定拉取 → 双轨导出 → 自动完整性校验 + 生成 4 张可视化图留档 → 打包只读 .tar"]
+  S1["Stage 1 · 1 GPU 短作业<br/>单模型冒烟 (YOLO26n / YOLO11s)<br/>跑通训练 + Loss 诊断 + 640×384 导出 + G3 Parity"]
+  S2["Stage 2 · GPU Job Array (--array=0-N%K)<br/>第 1 轮多模型并发横评 (1 GPU/Job)<br/>• 轨道 A: YOLO26n / YOLO26s / YOLO11s (+ 640/384 A/B)<br/>• 轨道 B: YOLO26m / YOLO26m-p2"]
+  S3["Stage 3 · GPU 按需加测与精调<br/>• 轨道 A 第 2 轮: YOLO26n/s-p2、0.5 CIoU+0.5 NWD、rect 微调、cls_pw<br/>• 轨道 B 第 2 轮: YOLO12m / RT-DETR-l (2 卡 DDP)"]
+  S4["Stage 4 · CPU 分区为主 + 按需 GPU<br/>ONNX 静态导出 → 6 种量化方式横评 + 敏感层混合精度 (必要时 GPU QAT)<br/>→ Slim ORT 算子增量审计 → 输出跨模型与量化总决策报告"]
+
+  S0 -->|"--dependency=afterok (不强制人工签收)"| S1
+  S1 -->|"--dependency=afterok"| S2
+  S2 -->|"看第 1 轮短板表触发"| S3
+  S2 -->|"--dependency=afterok"| S4
+  S3 -->|"--dependency=afterok"| S4
+```
+
+### 5.2 多卡与集群算力最大化规则
+
+| 场景维度 | 资源策略 | 工程依据 |
+| --- | --- | --- |
+| **轻量模型（`n / s`）与数据 `< 3 万帧`** | **每作业 1 张 GPU × Job Array 水平并发**（`--gres=gpu:1 --array=0-N%K`） | 4 张卡并行跑 4 个独立模型/实验，接近 **4× 线性扩展**、零 NCCL 通信开销、规避小数据大 batch 泛化掉点，且与单卡末段 `rect=True` 兼容；`%K` 按集群 QOS 控制并发上限保护 Fairshare 优先级 |
+| **中大模型（`m / RT-DETR-l`）或数据 `> 3–5 万帧`** | **单作业同节点多卡 DDP**（`--nodes=1 --gres=gpu:2~4`） | 严格限定同节点走 NVLink/PCIe；必须保持 `rect=False` 并按总卡数同步缩放 `batch` 与学习率 |
+| **单卡吃满 `> 85%` 利用率** | `$SLURM_TMPDIR` 本地 NVMe / `cache=ram` + `amp=True` + 足额 CPU 核 | 每张 GPU 配 `6–10` CPU core（`workers=8`），启动时将 Stage 0 只读 `.tar` 解压至计算节点本地 `$SLURM_TMPDIR`（退出时 `trap` 清理），杜绝 DataLoader 等盘饿死 GPU |
+| **CPU / GPU 分区严格错峰** | Stage 0 数据处理与 Stage 4 CPU ORT 量化/测速**全走 CPU 分区** | 昂贵的训练 GPU 节点只执行模型训练、QAT 与 CUDA/TensorRT 测速 |
+| **抢占与超时优雅续训** | `#SBATCH --signal=B:USR1@120` + `--requeue` | 提前 120 秒捕获 `USR1` 信号优雅刷盘 `last.pt` 与 `status.json`，重新排队后**仅允许按完全相同的 `RunSpec` 续训** |
+
+### 5.3 不可变 Run 目录规范
+
+每个 Slurm 作业（或 Job Array 子任务）独立落盘到 `runs/<run-id>/`，目录本身即是可追溯、可恢复、可对比的完整实验记录（不强依赖外部数据库）：
+
+```text
+runs/<run-id>/
+├── run.yaml                  # 不可变 RunSpec（数据集 SHA、代码 SHA、模型、全量超参、增强、seed、硬件信息）
+├── status.json               # 实时阶段 / Slurm JobID / 失败原因 / 可续训检查点
+├── slurm_<jobid>_<tid>.log   # Slurm 标准输出与错误日志 + GPU 利用率采样
+├── checkpoints/
+│   ├── best.pt
+│   └── last.pt
+├── metrics/
+│   ├── results.csv
+│   ├── loss_and_metrics_curves.png
+│   ├── training_health_diagnosis.json
+│   └── val_error_gallery.png
+├── exports/
+│   ├── best_fp32_640x384.onnx
+│   ├── best_fp16_640x384.onnx
+│   ├── data.yaml
+│   └── export_parity_report.json
+├── quantization/             # 6 种量化变体、校准集清单哈希、敏感层报告与 Slim ORT diff
+├── benchmarks/               # CPU 1T/4T + CUDA ORT/TRT 延迟与 HardwareProfile
+└── candidate.json            # 仅当 G0–G5 全部门禁通过时生成
+```
+
+### 5.4 可直接复用的 Slurm `sbatch` 模板（占位符按集群填写）
+
+```bash
+#!/bin/bash
+#SBATCH --job-name=baas-yolo-r1
+#SBATCH --partition=<GPU_PARTITION>        # 例如 gpu / a100 / rtx4090
+#SBATCH --nodes=1
+#SBATCH --ntasks=1
+#SBATCH --gres=gpu:1                       # 轻量模型 1 卡/作业；RT-DETR-l 或大数据按需改 gpu:2~4
+#SBATCH --cpus-per-task=8                  # 每卡配 6~10 CPU core 喂饱 DataLoader
+#SBATCH --mem=32G
+#SBATCH --time=08:00:00
+#SBATCH --array=0-4%4                      # %4 按集群 QOS 控制最大并发卡数
+#SBATCH --signal=B:USR1@120                # 超时/抢占前 120s 触发优雅保存
+#SBATCH --requeue
+#SBATCH --output=logs/%x_%A_%a.out
+#SBATCH --error=logs/%x_%A_%a.err
+
+set -euo pipefail
+
+# 1. 定义第 1 轮候选任务数组（严格控制变量，共享同一 Stage 0 数据快照）
+RUN_SPECS=(
+  "configs/r1_trackA_yolo26n_640x384.yaml"
+  "configs/r1_trackA_yolo26s_640x384.yaml"
+  "configs/r1_trackA_yolo11s_640x384.yaml"
+  "configs/r1_trackB_yolo26m_student.yaml"
+  "configs/r1_trackB_yolo26m_p2_student.yaml"
+)
+SPEC="${RUN_SPECS[$SLURM_ARRAY_TASK_ID]}"
+
+# 2. 将 Stage 0 只读数据归档解压到计算节点本地高速盘，避免打爆 NFS IOPS
+LOCAL_DATA="${SLURM_TMPDIR:-/tmp/baas_${SLURM_JOB_ID}_${SLURM_ARRAY_TASK_ID}}/dataset"
+mkdir -p "$LOCAL_DATA"
+cleanup() { rm -rf "$LOCAL_DATA"; }
+trap cleanup EXIT
+
+tar -xf "<SHARED_STORAGE>/snapshots/<DATASET_TAR>" -C "$LOCAL_DATA"
+
+# 3. 捕获 USR1 抢占信号转发给训练进程做优雅落盘，不静默篡改 RunSpec
+TRAIN_PID=""
+on_preempt() {
+  echo "[slurm] Caught USR1 preemption signal; requesting graceful checkpoint save..."
+  [[ -n "$TRAIN_PID" ]] && kill -TERM "$TRAIN_PID" 2>/dev/null || true
+  wait "$TRAIN_PID" 2>/dev/null || true
+  exit 0
+}
+trap on_preempt USR1
+
+# 4. 启动训练（替换为集群实际 uv / conda / apptainer 入口）
+<PYTHON_CMD> <TRAIN_ENTRY.py> \
+  --run-spec "$SPEC" \
+  --local-data-root "$LOCAL_DATA" \
+  --slurm-job-id "${SLURM_ARRAY_JOB_ID}_${SLURM_ARRAY_TASK_ID}" &
+TRAIN_PID=$!
+wait "$TRAIN_PID"
+```
+
+---
+
+## 6. 多方式模型量化评测与 Slim ORT 算子审计
+
+对胜出的生产轨道候选模型，在 **Stage 4** 复用 `BAAS_Cpp/tools/quantization/` 既有闭环工具链（`quantizer.py`、`sensitivity.py`、`run_model_experiment.py`、`benchmark_and_aggregate.py`），在同一份**零泄漏真实战斗校准集（`calib`，覆盖常景、远景、浓烟、EX 暗屏、2D EX 特写）**与固定黄金评测集上，完整横向对比 **6 种量化方式**：
+
+| 序号 | 量化方案 | 核心机制与配置 | 重点观察指标与适用端 |
+| :---: | --- | --- | --- |
+| **1** | **FP32 Baseline** | 经 `quant_pre_process`（BN 折叠）+ opset ≥ 13 规范化的基准模型 | 全精度与速度锚点 |
+| **2** | **FP16** | `convert_float_to_float16(keep_io_types=True)`，输入输出保持 FP32 | 体积直降 ~50%、0 新增标量类型；**CUDA / TensorRT / 移动端 ARM64 主力**，同时实测 x86 CPU 是否变慢 |
+| **3** | **Dynamic INT8** | 零校准动态权重量化（CPU 安全 `ConvInteger` 回退） | Conv 主导检测模型通常不如 Static QDQ，作为零成本基线对照 |
+| **4** | **Static QDQ INT8（6 组网格）** | `{MinMax, Entropy, Percentile 99.99}` × `{QUInt8, QInt8}`；采用 **Compute-Only QDQ**（仅量化 `Conv`/`MatMul`/`Gemm`/`ConvTranspose`，保护 Head `Sigmoid`/`Concat`/`Resize` 不量化） | 筛选全 INT8 最优校准组合（Round 0），直接检查定位框回归是否掉点 |
+| **5** | **敏感层混合精度恢复** | **Stage A**（ORT `qdq_loss_debug` SQNR 排序）+ **Stage B**（单层回退 FP32 端到端归因）→ 逐轮将最敏感层（常为 stem / 回归头）升为 **`W8A16`**（`QInt16` 激活 + `QInt8` 权重）或回退 **`FP32`**，记录 `pareto_rounds.csv` | 在满足门禁前提下寻找最低回退比例、最小体积与最快 CPU 4T 延迟的帕累托最优解 |
+| **6** | **QAT（按需 GPU 保底）** | 仅当方案 4–5 均无法跨过精度门禁时，在 GPU 节点跑 15–20 epoch 量化感知训练（可选叠加 `distill_model` 教师蒸馏）后再导出 | 解决小目标远景学生与超薄血条回归头在 PTQ 下的精度掉点 |
+| *(附加)* | **TensorRT FP16 / INT8** | 在目标 CUDA 显卡上本地构建引擎（缓存键绑定 ONNX SHA、TRT/CUDA/驱动版本与静态 shape），**绝不上传 `BAAS_resource`** | 按统一 `host-frame → boxes` 端到端边界（含 H2D、GPU 预处理、推理、解码/NMS、D2H）与 ORT CUDA 同台对比 |
+
+### 量化验收门禁与 Slim ORT 算子增量审计
+
+- **精度硬红线**（对齐 `BAAS_Cpp/tools/quantization/model_registry.py` `YOLO_GATES`）：相对 FP32 基线，**`mAP@50` 掉点 `≤ 0.5%`**、**`Precision` 掉点 `≤ 0.5%`**、**`Recall` 掉点 `≤ 0.5%`**、**最差单类召回率（`worst_class_recall`）掉点 `≤ 1.5%`**。
+- **速度真实收益原则**：在目标平台 CPU（单核 `1T` 与 `4T`，`ORT_ENABLE_ALL`，`warmup=15, runs=60` 串行零争抢）实测无净提速或反而变慢的量化变体直接淘汰——**不为量化而量化**（参考 OCR `Scheme M` 实测：`v6_tiny_det` Conv 占比 98.8% 下 CPU INT8 反慢 `1.4–2.3×`，果断保持 FP32）。
+- **Slim ORT 算子与类型增量 diff**：对每个通过门禁的候选 ONNX 运行 `deploy/conan/scripts/generate_ort_ops_config.py --probe-optimized`，输出相对现网 `1.32.0-slim1`（`required_operators.config`）的新增算子（如 `TopK`、`QuantizeLinear`、`DequantizeLinear`、`QLinearConv`）与新增标量类型（如 `int8_t`、`int16_t`），用于评估四平台预编译包体积增量与是否触发 `.github/workflows/build_slim_onnxruntime.yaml` 重建。
+
+---
+
+## 7. Loss 曲线诊断、决策输出总表与 G0–G5 发布门禁
+
+### 7.1 训练 Loss 曲线自动诊断口径
+
+每个 Run 结束后自动绘制 `loss_and_metrics_curves.png`（`train/val` 同轴展示 `box_loss`、`cls_loss`、`dfl_loss`、学习率曲线及 `mAP@50` / `mAP@50-95` / `P` / `R`）并输出 `training_health_diagnosis.json` 与 `val_error_gallery.png`（FP/FN/换装混淆 Top-20 错例）。注意 **`YOLO26`（`reg_max=1`）日志中的 `dfl_loss` 实为 L1 边框距离损失**，对比不同家族时按各自趋势判断，不跨家族比绝对值。
+
+| 自动诊断标签 | 典型曲线特征 | 常见根因与处理动作 |
+| --- | --- | --- |
+| **`HEALTHY`** | `train`/`val` 各项 loss 平滑单调下降，`close_mosaic` 后 `val mAP` 稳步抬升并收敛，无显著反弹 | 通过诊断，放行后续导出与量化 |
+| **`OVERFIT`** | `train_loss` 持续下降但 `val_loss`（尤其 `cls_loss`）在中后期持续抬头，或 `train-val` gap 持续扩大 | 检查 30 FPS 会话切分是否不足、增补不同关卡样本、微调 `weight_decay` / 增强强度或提前截取最佳 epoch |
+| **`UNDERFIT`** | `train_loss` 下降缓慢或停在高位，`mAP` 长期低迷 | 检查学习率/优化器配置、预训练权重是否成功加载、标签坐标是否错位（复查 Stage 0 `03_dataloader_aug_batch.png`） |
+| **`UNSTABLE`** | 出现 `NaN`/`Inf`、梯度尖刺或验证集 `mAP` 剧烈锯齿震荡 | 检查坏图/极小退化框、开启 `bf16`/`fp32` 排查 AMP 溢出、核对是否混入极少样本长尾类（`min_boxes` 过低） |
+| **`DATA_LEAK_SUSPECT`** | 前 5–10 epoch `val_mAP@50` 即异常飙升至 `> 0.98` 且与 Golden Eval 差距悬殊 | 立即核查 train/val 是否发生同局 30 FPS 相邻帧泄漏 |
+| **`CLOSE_MOSAIC_DROP`** | 关闭 Mosaic 后 `val_loss` 骤升或 `mAP` 明显回落 | 复查 `scale` 下限、LetterBox 几何或 `close_mosaic` 阶段学习率是否过高 |
+
+### 7.2 六大核心决策问题 ↔ 必交输出产物总表
+
+整套 Slurm 流水线跑完后，所有汇总输出必须直接、量化地回答以下 6 个核心拍板问题：
+
+| 核心决策问题 | 必交输出产物 | 直接拍板依据 |
+| --- | --- | --- |
+| **1. 数据是否干净、加载无错？** | `stage0_data_audit/`：`data_integrity_report.json` + 4 张可视化图（`01`–`04`） | 程序校验 0 坏图、0 跨集泄漏即自动放行训练；4 张可视化图完整落盘，供随时复查原图与增强 Batch 框位 |
+| **2. Loss 曲线与收敛是否正常？** | `metrics/loss_and_metrics_curves.png` + `training_health_diagnosis.json` + `val_error_gallery.png` | 状态为 `HEALTHY`，无过拟合抬头、无 NaN/剧烈震荡、Top-20 错例无系统性脏标 |
+| **3. 到底选哪个模型架构与尺寸？** | `summary/model_comparison.md` + `pareto_acc_vs_latency.png`（含 **Stacked/Dense 叠条重叠切片**、远景小人召回、最差 Top-5 类、换装混淆、浓烟 FP 率与 CPU 1T/4T / CUDA 延迟） | 在精度-延迟帕累托前沿锁定 CPU 主力档与 GPU 高精档，并明确决定是否触发第 2 轮 `-p2` |
+| **4. 输入到底用 `640×640` 还是 `640×384`？** | `summary/rect_640x384_ab_report.md` + `exports/export_parity_report.json` | 精度/远景/血条掉点 `≤ 0.3%` 且 CPU 提速 `≥ 30%`，G3 Parity 坐标误差达标即全线切换 |
+| **5. 离线 `student` 粗定位器预标够不够稳？** | `coarse_student/unseen_eval_report.md` + `unseen_pred_gallery.png` | **Unseen-Student Holdout** 召回率（`Recall@0.5/0.75`）与平均 IoU 显著优于细粒度低阈值兜底、Boss/载具误报可控，决定是否上线 `YoloModelManager` `tier_b` 或触发第 2 轮 `YOLO12m`/`RT-DETR-l` |
+| **6. 哪种量化方案最优、Slim ORT 代价几何？** | `quantization/<model>/final_report.md` + `pareto_rounds.csv` + `slim_ort_ops_delta.txt` | 6 种方案横向对比：筛选全部精度门禁 PASS、端侧实测真提速、Slim ORT 算子/包体增量可接受的最终交付变体 |
+
+### 7.3 G0–G5 Fail-Closed 门禁与人工发布闸门
+
+| 门禁 | 校验边界 | 未通过时的行为 |
+| :---: | --- | --- |
+| **G0 · Lineage** | 数据集 commit SHA、训练代码 commit SHA（脏树附源码摘要）、基模型 SHA、完整 `run.yaml`、环境与所有输出文件 SHA-256 完整可追溯 | 拒绝生成 `candidate.json` |
+| **G1 · Dataset** | Stage 0 自动完整性校验通过（0 坏图、0 跨集泄漏、无假阴性污染）且 4 张可视化体检图已生成归档（不强制阻塞等待人工签收） | 完整性校验失败或出图异常时阻断 GPU 训练启动 |
+| **G2 · Baseline Accuracy** | FP32 基线达到 `RunSpec` 预设的总体与最差单类精度/召回阈值，且 Loss 诊断正常 | 留在本地诊断，不进入后续量化发布候选 |
+| **G3 · Export Parity** | PyTorch 与导出 ONNX 在固定回归集上输出坐标、置信度与指标差异在容差内（确认 `640×384` LetterBox 1:1 对齐） | 阻断导出链路，禁止用错位几何测速或量化 |
+| **G4 · Quantized Quality** | 校准集清单可追溯；量化变体满足 `mAP@50 ≤ 0.5%`、`P/R ≤ 0.5%`、`worst_class_recall ≤ 1.5%` 且完成 Slim ORT 算子增量审计 | 标记 `GateFailed`，自动尝试敏感层恢复/QAT 或保留 FP32/FP16 |
+| **G5 · Runtime Performance** | 目标硬件 Profile（Win CPU 1T/4T、Win CUDA、Linux/macOS/Android）按完整端到端边界实测 mean/P50/P95/P99 与峰值内存达标，无静默后端回退 | 拒绝标记为可发布候选 |
+
+- **人工发布闸门**：全部门禁通过仅在本地产出 `candidate.json`（`Local Candidate`），**绝不自动推送或修改消费者配置**。仅在维护者审阅完整报告并明确批准版本后，方可执行 `BAAS_resource` 多资产 GitHub Draft Release 上传 → 远端文件名/大小/SHA-256 全量复验 → 正式发布 → 独立更新 `BAAS_Cpp/resources.lock.json` 与重跑 `generate_resources.py`。

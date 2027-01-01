@@ -1,0 +1,319 @@
+---
+title: BAAS YOLO Dataset Rules
+description: Authoritative specification for BAAS battle recording & YOLO character detection SSOT storage, distributed class reconciliation, compact training export, false-negative contamination guards, and human-AI safety rules.
+---
+
+This page specifies the mandatory engineering rules governing the **BAAS Battle Recording & YOLO Character Detection Dataset** (ModelScope `Pur1fy/BAAS-Dataset`) across distributed annotation, global class vocabulary evolution, compact training export, `BAAS_Cpp` inference round-trips, and AI-assisted labeling/QA. For recorder build instructions and the binary MCAP layout, see [Battle Data Recorder & ROS 2 MCAP Toolchain](./battle-recorder); for dual-track model selection, 2.5D augmentation recipes, Slurm training orchestration, loss diagnostics, and quantization comparison, see [BAAS YOLO Training, Slurm Orchestration & Quantization Guide](./yolo-training); for `BAAS_Cpp` runtime consumption, see [BAAS_Cpp Architecture & Execution Context Specification](./cpp-architecture).
+
+<Callout type="warn" title="Three Core Invariants (Mandatory for All Tools & Contributors)">
+  1. **Name-Grounded, Append-Only Storage**: Every `labels.pb` embeds `yolo_class_names` so each box's semantic truth is `yolo_class_names[yolo_cls[i]]`. Offline annotators may have divergent tail ordering at `17+`; on open, sync, or push, new names are deterministically appended to root `yolo_classes.yaml` (`0..16` permanently frozen) and local `yolo_cls[]` IDs are remapped by name.
+  2. **Frequency-Compacted, Contamination-Safe Training Export**: Never export `0`-box or ultra-low-sample tail classes into production fine-grained YOLO `data.yaml`. Exports filter active classes by `--min-boxes` / `--min-frames`, compact them into contiguous training IDs `0..K-1`, and **drop any frame containing a filtered-out rare-class box (`drop_frame` default)** so visible unboxed chibi sprites are never fed to YOLO as false-negative background.
+  3. **Strict Dual-Track Separation Between Production Recognition and Offline Coarse Pre-Labeling**: **Never** add a generic `person` / `student` superclass into `yolo_classes.yaml` or the production multi-class model (it breaks TAL single-GT assignment and causes `BAAS_Cpp` per-anchor `argmax` to swallow specific student IDs). Generic localization for unseen characters must be **derived at export time, trained separately, and consumed strictly offline** (see Section 8).
+</Callout>
+
+## 1. Single Source of Truth (SSOT) & Layered Artifact Architecture
+
+The authoritative SSOT for battle recordings and labels is **ModelScope `Pur1fy/BAAS-Dataset` (`master` branch)** (while Hugging Face `Pur1fy/BlueArchive-YOLO-CharacterDetection-dataset` tag `legacy-yolo-v1` is preserved as an immutable historical archive; the sibling `cost_benchmark/` directory hosts 8 standalone JP cost detection MCAPs and per-frame ground-truth indices independently of `battle_recordings/` and the YOLO annotator—see [Auto Fight & Recognition Development](./auto-fight-dev)). Flat Ultralytics directories (`images/*.png + labels/*.txt`) are **ephemeral build artifacts** streamed on demand and must never be hand-maintained as primary storage.
+
+| Path (under `battle_recordings/`) | Mutability | Git LFS | Authoritative Role |
+| --- | --- | :---: | --- |
+| `samples/<sample_id>/<sample_id>_0.mcap` | **Immutable** | Yes | Lossless `1280×720` PNG stream (ROS 2 CDR1) + Footer attachments `baas/sample_meta.pb` & `baas/timeline_index.pb` (`O(1)` `mmap` frame slicing and `ref_frame` exact-duplicate deduplication) |
+| `samples/<sample_id>/metadata.yaml` | **Immutable** | No | Standard `rosbag2` metadata mirroring `baas.formation`, frame/entity counts, slot count, and capture latency metrics |
+| `samples/<sample_id>/labels.pb` | **Mutable (Primary SSOT)** | Yes | Columnar `baas.recording.v1.BattleLabelTable` (`label_source`, `valid_mask`, HUD scalars, CSR-packed YOLO boxes, and self-contained `yolo_class_names` snapshot) |
+| `samples/<sample_id>/ai_review.json` | **Mutable (Optional Sidecar)** | No | `baas.ai_review.v1` QA findings and staged proposals on human-verified frames (bound via dual-CAS to `label_sha256` and slice `anchor_frame_box_digest`) |
+| `yolo_classes.yaml` | **Append-Only** | No | Global canonical class registry (`0..16` permanently frozen for legacy model compatibility; new classes appended strictly at `17, 18, ...`) |
+| `annotation_tasks.json` | **Mutable (Synced Ledger)** | No | Per-session workflow state (`raw` / `prelabeled` / `annotating` / `annotated` / `submitted` / `rework` / `approved`), split assignment, and `label_sha256` |
+| `manifest.parquet` / `tables/{class,mode}_stats.parquet` / `dataset_index.pb` | **Derived Read-Only Views** | Yes | Lightweight summary tables (~`40 KB` total) atomically rebuilt by `sync_battle_index.py` for zero-MCAP remote dashboards and class-gap queries |
+
+### Zero-MCAP Skeleton Sync & Shrink Guard
+
+- **On-Demand Pull**: Clients pull the non-MCAP skeleton first (`pull-skeleton`: `manifest.parquet`, `yolo_classes.yaml`, `annotation_tasks.json`, and all `samples/*/{metadata.yaml,labels.pb}` — ~`161 KiB` across 27 sessions, `0` `.mcap` bytes), then download individual `<sample_id>_0.mcap` archives on demand.
+- **Partial-Cache Wipeout Guard**: When local `.mcap` files are absent for unpulled sessions, `sync_battle_index.py` reconstructs full 27-session statistics from `metadata.yaml + manifest.parquet + dataset_index.pb + labels.pb`. If any previously indexed sample directory is missing locally, sync aborts with `409 PARTIAL_CACHE_SYNC_BLOCKED` (unless `--allow-prune` is explicitly passed on CLI), preventing partial caches from wiping remote sessions.
+- **Staged Atomic Push**: Pushing annotations copies only the updated `labels.pb` plus the 6 rebuilt root index/table files (~`113 KB`) into an isolated temporary directory for a single atomic commit (**zero `.mcap` hashing or re-upload**), guarded by pre-push `/repo/tree` `Sha256` CAS (auto-rebasing summary tables if another sample advanced on `master`, or returning `409` on same-sample conflicts).
+
+---
+
+## 2. Canonical Naming Standard & Distributed `labels.pb` Vocabulary Reconciliation
+
+### Canonical Naming Rules
+
+1. **Student Classes**: Must use the exact canonical English identifier **`en_name`** from the 5-language SchaleDB catalog (`students_index_5lang.json`, 284 students), preserving exact casing, parentheses, and punctuation — e.g., `Hina (Dress)`, `Hoshino (Swimsuit)`, `Hoshino (Armed)`, `Shiroko*Terror`, `Mari (Pop Idol)`. Dual-form units (such as `Hoshino (Armed)` Tank `10098` and Dealer `10099`) share a single canonical detection class `Hoshino (Armed)`.
+2. **Frozen Legacy Prefix (`0..16`)**: IDs `0..16` in `yolo_classes.yaml` (`0: Aris (Maid)` through `16: Kazusa`, including currently 0-box reserved slots `10: Kayoko (New Year)` and `12: stu_h_bar`) are permanently locked to existing `BAAS_Cpp` `best.onnx` weights and **must never be renumbered, renamed, or deleted**.
+3. **Permanent Storage Retention**: Once registered, every valid class is preserved permanently in `yolo_classes.yaml` and `labels.pb` regardless of box count; rare-class filtering happens exclusively at training-export time.
+
+### Distributed Offline Authoring Freedom & Deterministic Canonicalization
+
+Multiple human contributors or AI agents labeling new characters offline never need to pre-coordinate integer IDs at `17+`:
+
+```mermaid
+flowchart LR
+  UA["User A Offline labels.pb<br/>0..16 + 17: Hina (Dress)"] --> Sync["Sample Open / sync_battle_index.py / Pre-Push Sync"]
+  UB["User B Offline labels.pb<br/>0..16 + 17: Shiroko*Terror"] --> Sync
+  Root["Root yolo_classes.yaml (SSOT)<br/>0..16 Frozen + Appended:<br/>17: Hina (Dress)<br/>18: Shiroko*Terror"] --> Sync
+  Sync -->|"lut[local_id] = global_id[name]<br/>O(N) vectorized remap & atomic rewrite"| OutB["Canonicalized B labels.pb<br/>yolo_cls: 17 → 18<br/>yolo_class_names synced to root"]
+```
+
+- **Self-Contained Semantic Identity**: Every saved `labels.pb` embeds `BattleLabelTable.yolo_class_names`. The true semantic identity of box `i` is always **`labels.yolo_class_names[yolo_cls[i]]`** (falling back to root `yolo_classes.yaml` only on legacy `labels.pb` files with an empty `yolo_class_names` field).
+- **Divergent Tail Ordering Allowed**: Tools **must never reject or fail** a `labels.pb` merely because its `17+` tail ordering in `yolo_class_names` differs from root `yolo_classes.yaml`. Per-file validation only rejects empty names, duplicate names within the same `labels.pb`, or out-of-bounds `yolo_cls[i]` indices.
+- **Vocabulary reconciliation**. Opening a sample through the workspace aligns names in memory by default. Explicit synchronization, push or in-place normalization persists the mapping as follows.
+  1. Any canonical class name present in any `labels.pb` `yolo_class_names` (normalized via SchaleDB aliases where applicable) not yet in root `yolo_classes.yaml` is deterministically appended at `17, 18, ...`.
+  2. Any `labels.pb` whose `yolo_class_names != global_yolo_classes` has its `yolo_cls[]` array remapped in `O(N)` vectorized time via `lut[local_id] = global_id[local_names[local_id]]`, updates `yolo_class_names = global_yolo_classes`, and atomically rewrites `labels.pb` in place via `.pb.tmp` + `fsync` + `os.replace` (skipped only under `--check-only` / `canonicalize_in_place=False`).
+
+---
+
+## 3. Compact YOLO Training Export & Rare-Class Filtering
+
+While storage preserves every historical and newly started class losslessly, YOLO training exports (`export_yolo_split.py`, `POST /api/v1/export/yolo`, and MCP `export_yolo_dataset`) **must filter out empty/rare classes and compact active classes into contiguous IDs `0..K-1`**.
+
+### Why `0`-Box and Ultra-Rare Classes Must Never Enter YOLO `data.yaml`
+
+1. **TAL Assignment & BCE Gradient Dilution**: YOLOv8 / YOLOv11 Task-Aligned Assigner (TAL) and BCE classification heads evaluate losses across `8,400` anchors per frame. Dead (`0`-box) or ultra-sparse channels contribute purely negative classification gradients, slowing convergence and miscalibrating foreground confidence scores.
+2. **Fine-Grained Character Alt Confusion**: Blue Archive frequently fields visually similar alts in the same squad (e.g., `Ui` vs. `Ui (Swimsuit)`, `Hoshino (Swimsuit)` vs. `Hoshino (Armed)`, `Aris` vs. `Aris (Maid)`). An under-sampled alt (`< 50` boxes) lacks pose and VFX diversity, destabilizing decision boundaries against high-sample counterparts.
+3. **Validation `mAP` & Checkpoint Distortion**: Ultralytics computes macro-averaged `mAP@50:95` with equal weight per registered class. A class with only 2–3 validation boxes introduces large metric variance (`±0.10`), causing early stopping and `best.onnx` selection to pick suboptimal epochs.
+4. **`BAAS_Cpp` ONNX Runtime Tensor Overhead**: `BAAS_Yolo_v8` outputs `[1, 4 + nc, 8400]`. Dropping dozens of unready tail channels directly reduces ORT tensor bandwidth and per-anchor `minMaxLoc` / NMS scan latency in C++.
+
+### Frequency Filtering & `0..K-1` Compaction Options
+
+| Option (CLI / REST & MCP) | Default | Behavior |
+| --- | --- | --- |
+| `--min-boxes` / `min_boxes` | **`50`** in UI & production REST/MCP (`1` on raw CLI) | Retains only classes with `boxes >= min_boxes` across `entity_id`-deduplicated exportable frames (`1` drops only `0`-box classes such as `10` and `12`) |
+| `--min-frames` / `min_frames` | `0` | Retains only classes appearing in `frames >= min_frames` deduplicated frames (prevents single static bursts from passing without scene diversity) |
+| `--only-verified` / `only_verified` | **`true`** | Production exports require human verification, including confirmed negatives. |
+| `--val-ratio` / `val_ratio` | `0.15` | Contiguous **per-sample temporal tail split** into `train` and `val` (never random-shuffling adjacent 30 FPS frames across splits) |
+| `--keep-empty-classes` | `false` | Diagnostic override only; never enable for production training |
+
+Surviving `K` classes are compacted in ascending global-ID order into contiguous training IDs **`0 .. K-1`** in `data.yaml` (`nc: K`), accompanied by an auditable **`export_manifest.json`**:
+
+```json
+{
+  "schema": "baas.yolo_export_manifest.v1",
+  "min_boxes": 50,
+  "min_frames": 0,
+  "only_verified": true,
+  "excluded_box_policy": "drop_frame",
+  "included_classes": [
+    { "train_id": 0, "global_id": 0, "name": "Aris (Maid)", "boxes": 117, "frames": 117 },
+    { "train_id": 1, "global_id": 1, "name": "Aru", "boxes": 137, "frames": 132 }
+  ],
+  "excluded_classes": [
+    { "global_id": 10, "name": "Kayoko (New Year)", "boxes": 0, "frames": 0 },
+    { "global_id": 17, "name": "Hina (Dress)", "boxes": 18, "frames": 18 }
+  ],
+  "exported_train_frames": 629,
+  "exported_val_frames": 111,
+  "exported_negative_frames": 1,
+  "dropped_contaminated_frames": 18
+}
+```
+
+---
+
+## 4. False-Negative Background Contamination Guard (`--excluded-box-policy`)
+
+When a rare class (`0 < boxes < min_boxes`, e.g., `Hina (Dress)` with 18 labeled boxes) is excluded from `data.yaml`, **how frames containing that character are handled** is critical to detector recall:
+
+```mermaid
+flowchart TD
+  F["Deduplicated Exportable Frame (label_source valid & valid_mask has 0x10)"] --> Q0{"original_box_count == 0 ?"}
+  Q0 -->|"Yes (e.g. 2D EX Live2D Cut-In)"| Neg["Preserve as True 0-Box Negative<br/>Write empty .txt to suppress cut-in FPs"]
+  Q0 -->|"No (frame originally had ≥1 box)"| Q1{"Contains ≥1 box from an<br/>excluded rare class (< min_boxes) ?"}
+  Q1 -->|"No (all boxes in active 0..K-1)"| KeepAll["Export PNG & compacted 0..K-1 .txt labels"]
+  Q1 -->|"Yes"| Pol{"--excluded-box-policy"}
+  Pol -->|"drop_frame (Default & Mandatory Standard)"| Drop["Skip Entire Frame<br/>Increment dropped_contaminated_frames"]
+  Pol -->|"strip_box (Optional Partial Mode)"| Strip{"Remaining active boxes<br/>after stripping > 0 ?"}
+  Strip -->|"Yes"| KeepRem["Export frame with remaining active boxes only"]
+  Strip -->|"No (0 active boxes left)"| Drop2["Force-Drop Frame!<br/>Never emit a fake 0-box negative"]
+```
+
+| Policy / Case | Exact Rule | Engineering Rationale |
+| --- | --- | --- |
+| **`drop_frame` (Default & Production Standard)** | Skip the **entire frame** whenever it contains `>= 1` box belonging to a filtered-out rare class (counted in `dropped_contaminated_frames`) | Leaving a visible, unboxed 3D chibi sprite in a training image forces YOLO's background loss to penalize chibi halo/body features, poisoning foreground recall |
+| **`strip_box` (Optional Partial Retention)** | Strip excluded-class boxes and export remaining active boxes on that frame — **except if `0` boxes remain on a frame that originally had `>= 1` boxes, the frame is still force-dropped** | Useful only when mixed-squad co-occurrence frames are scarce; the hard floor guarantees an occupied combat frame never turns into a fake empty negative |
+| **True `0`-Box Pure Negatives Preserved** | Frames originally verified with `0` boxes (`original_box_count == 0` and `valid_mask & 0x10 != 0`, **strictly limited** to non-combat HUD frames such as 2D Live2D EX skill cut-ins where **neither character bodies nor allied HP bars exist**) are **always exported with an empty `.txt`** | Teaches YOLO to predict `0` boxes cleanly during 2D EX cut-ins and transitions without hallucinating detections on 2D illustrations (see Section 6 for smoke-occluded combat frames) |
+
+### CLI & Companion Export Examples
+
+```powershell
+# 1. Direct Python export of a compact verified training set (min_boxes=50 + drop_frame guard)
+uv run --project D:\github\BAAS_Cpp\apps\tools\battle_recorder\python `
+  python D:\github\BAAS_Cpp\apps\tools\battle_recorder\python\export_yolo_split.py `
+  --samples-root D:\github\datasets\baas_autofight_v2\samples `
+  --output-dir D:\tmp\yolo_export_k `
+  --min-boxes 50 `
+  --min-frames 0 `
+  --excluded-box-policy drop_frame `
+  --val-ratio 0.15 `
+  --only-verified
+
+# 2. Companion deterministic JSON CLI export (for training pipelines & AI agents)
+uv run --project D:\github\BAAS_Cpp\apps\tools\battle_recorder\python `
+  baas-annotator export-yolo `
+  --battle-root D:\github\datasets\baas_autofight_v2 `
+  --output-dir D:\tmp\yolo_export_k `
+  --min-boxes 50 `
+  --excluded-box-policy drop_frame `
+  --only-verified `
+  --json
+```
+
+---
+
+## 5. C++ Inference & Pre-Label Name Round-Trip + Human-AI Safety Rules
+
+### Zero-Drift Name Round-Trip Across `BAAS_Cpp` and `YoloModelManager`
+
+1. **`BAAS_Cpp` Name-Based Binding**: `ObjectPositionUpdater` (`apps/BAAS/src/module/auto_fight/screenshot_data/ObjectPositionUpdater.cpp`) and `BAAS_Yolo_v8` load the exported `data.yaml` (`0..K-1`) paired with `best.onnx` and resolve workflow character targets **by canonical class name string**, never by hardcoded global IDs. Compact-exported checkpoints drop directly into `BAAS_Cpp`.
+2. **Active-Learning Pre-Label Flywheel**: When any compact-trained `K`-class `.onnx` checkpoint (`data.yaml` or embedded Ultralytics `onnx.metadata_props["names"]`) is registered in `YoloModelManager` (`baas_annotator/assist/yolo_manager.py`), predictions are mapped from `train_id (0..K-1) -> canonical class_name -> global yolo_classes.yaml ID` by exact string lookup, preventing ID misalignment across iterative training waves.
+
+### `label_source` Provenance Tiers & AI Write-Protection Redlines
+
+| `label_source` | Enum Name | Permitted Writer | Export & Overwrite Protection Rule |
+| :---: | --- | --- | --- |
+| `0` | `UNLABELED` | Initialization / Reset | Unlabeled frame; skipped by `--only-verified` and labeled exports |
+| `1` | `AUTO_PRELABEL` | AI Agent / YOLO `.onnx` / Gemini & GPT Grounding / 4-DoF Tracker | Machine bootstrap draft; may be refined by AI or promoted to `2` via human verification |
+| `2` | `HUMAN_VERIFIED` | **Human UI Only (`actor="human_ui"`)** | Gold-standard human-confirmed truth (including `0`-box negatives); **AI must never overwrite, delete, or self-promote to `2`** |
+| `3` | `HUMAN_SKIP` | **Human UI Only (`actor="human_ui"`)** | Explicitly excluded ambiguous/corrupt frame; skipped by both training export and AI pre-labeling |
+
+<Callout type="info" title="Non-Destructive Human-AI Co-Authoring">
+  - **Human verification**. Scripts produce drafts. Verified frames receive proposals only and skipped frames stay untouched. Compare each crop, inspect the whole frame, then confirm bodies and bars separately. Bulk approval and MCP self-approval are blocked. Restart the check if either revision changes. See the [annotation guide](./battle-recorder).
+  - **Formation-Scoped Class Registration (`FORMATION_PRIOR_REQUIRED`)**: AI agents may auto-register classes only when the `en_name` exists in **both** SchaleDB `students_index_5lang.json` and dataset `SampleMetadata.formation` (plus the built-in universal structural class `stu_h_bar`); Bosses, summons, and non-formation entities stage as proposals requiring human UI approval so hallucinations never pollute the append-only registry.
+</Callout>
+
+---
+
+## 6. Heavy VFX Occlusion & `#12 · stu_h_bar` (Allied HP-Bar Anchor) Labeling Specification
+
+In Total Assault and Final Restriction Release raids (such as `Yesod` laser-explosion black smoke, 3D boss fist slams, and 6-striker `Tiphareth` brawls), 3D particle VFX routinely **occlude 100% of allied 3D character meshes** for `0.67–1.03 s` (`20–31` consecutive frames at 30 FPS), leaving only the Unity Screen-Space Overlay UI HP bars and status icons visible above the smoke. Because single-frame detector training and online multi-frame runtime tracking have fundamentally different observability requirements, contributors and automated tools must enforce the following decoupled rules (for runtime tracking and student retreat detection, see [Auto Fight and Recognition Development](./auto-fight-dev)):
+
+<Callout type="warn" title="Never Interpolate 100%-Occluded Character Bodies (char_body) into Single-Frame YOLO Training">
+  Ultralytics YOLOv8 / YOLO11 is a **memoryless single-frame CNN detector**. When opaque black smoke or explosion whiteout obliterates 100% of a student's body pixels, the underlying bounding box contains only homogeneous smoke texture beneath a generic green bar. Synthesizing positive character boxes (e.g., `Hina (Dress)`, `Mika`) across 100%-occluded frames via HP-bar offsets or keyframe interpolation forces Task-Aligned Assigner (TAL) to bind `opaque smoke + generic HP bar` directly to specific student classes—causing severe **feature poisoning**, widespread VFX smoke false positives, and degraded inter-student classification margins. Character body boxes (`char_body`) **must only be drawn when visually identifiable torso/head/halo/weapon features are present**, tightly hugging the visible silhouette (including visible halo, hair, torso/shoe soles, and visible held weapons and protruding gun barrels) while strictly excluding overhead HP bars, UI bubbles, damage numbers, and particle VFX. If full occluded trajectories are ever stored for offline Multi-Object Tracking (MOT) evaluation, they must be isolated in a dedicated `track_only` evaluation layer strictly filtered out of single-frame `export_yolo_split.py` exports.
+</Callout>
+
+### Student Body Box (`char_body`) Visible-Silhouette Labeling Rules & Review Checklist
+
+All student body boxes (`char_body`) follow one authoritative rule: **hug the visible silhouette tightly (including visible held weapons and protruding gun barrels) while strictly excluding non-character UI overlays and VFX**:
+
+1. **Must Include (Visible Silhouette)**: Visible **halo**, **hair**, **torso/limbs/shoe soles**, and **visible held weapons and protruding gun barrels**. Align all four edges tightly to the outermost visible pixels of the student and held weapon without loose background padding.
+2. **Must Exclude (Non-Character Elements)**: Overhead HP bars (`#12 · stu_h_bar`), **UI emoji/status bubbles** (smiley, exclamation, reload, or speech bubbles), **damage numbers**, **ground shadows**, **muzzle flashes and skill particle VFX**, and **adjacent teammates**.
+3. **Human Review & Edge-Case Safeguards**:
+   - **Multi-Student Crowded Overlaps**: Give each visible student an independent tight box around her own visible silhouette (boxes may legitimately overlap); never merge close teammates into one oversized box, and never crop off a student's visible limbs or held weapon where edges cross a neighbor.
+   - **UI Bubbles & HP-Bar Edge Contact**: When smiley/reload bubbles or `stu_h_bar` touch the top of a halo, hair, or weapon edge, stop the box cleanly at the character/weapon outer contour without swallowing the bubble or HP bar.
+   - **Bright-Flash `DEL` Safeguard**: On frames with bright lasers, explosion glare, or dense skill particles, keep a tight box around whatever torso, halo, or weapon contour remains visually identifiable—**never reflexively press `DEL` merely because the frame is bright or partially washed out** (which creates severe false negatives); only omit `char_body` when 100% smoke or whiteout obliterates identifiable body features, following the three-way decision table below (bar-only or `HUMAN_SKIP (3)`).
+
+### Exact `#12 · stu_h_bar` Full-Outer-Border Labeling Rules
+
+`yolo_classes.yaml` permanently reserves **`12: stu_h_bar`** (allied striker overhead HP-bar structural anchor) inside the frozen `0..16` legacy prefix. When annotating `stu_h_bar`, enforce three strict rules:
+
+1. **Lock Tightly to the Full Physical Outer Container `[left_white_border .. right_white_border]` (Never Box Partial Green Stubs)**:
+   - On `1280×720` frames, allied striker HP-bar outer dimensions scale dynamically across **`~45–72 × 5–10 px`** with stage camera focal distance (`~70–74 × 7–9 px` in close-up mainline/commission stages, `~51–62 × 5–7 px` in zoomed-out `Yesod` raids, `~45–60 × 4–6 px` in 6-striker `Tiphareth` FRR; up to `~11–12 px` tall when a stacked shield sub-bar is present).
+   - Regardless of HP depletion, white shields, or right-end occlusion by a neighbor's badge, **always enclose the entire physical bar container from the left `1 px` light-gray outer border to the right `1 px` light-gray outer border**. Boxing only the remaining green fill stub (e.g., `15 px` on a 27%-HP unit) shifts horizontal center `cx` leftward by **`-20 to -25 px`**, causing runtime targeting raycasts to miss narrow striker colliders.
+   - **No Artificial Vertical Over-Padding (`GROUP_NMS = 0.50` Survival)**: Keep top and bottom edges tight to the physical outer border (including any stacked shield bar) rather than padding vertically to `14+ px`; otherwise vertically stacked frontline HP bars (`dx = 4–18 px, dy = 5–7 px`) exceed `IoU > 0.45` and get suppressed by per-class `GROUP_NMS = 0.50`.
+2. **Unify All Allied Striker HP-Bar Visual States Under One Class**:
+   - **Normal Green & Low-HP Fills**: Standard lime-green fill (`HSV ≈ [37, 248, 242]`) plus low-HP yellow/orange/red transitions;
+   - **Pure-White / Pale-Cyan Shields (`Shield`)**: High-value achromatic white/cyan shield segments (`S < 12, V ≈ 230–240`), even when a heavy shield on a low-HP student leaves 80%–100% of the bar pure white with zero green pixels;
+   - **All Three Gray-HP States**: (i) depleted slate-gray empty trough (`HSV ≈ [110, 32, 152]`), (ii) boss max-HP corrosion gray segments (e.g., `Kurokage` intimidation/erosion), and (iii) **EX card-aiming dimmed screen (`V ≈ 90–95`)** when lifting an EX skill card into bullet-time targeting dims non-highlighted layers;
+   - **UI Z-Order Partial Badge Cuts**: When a closer (`larger Y`) teammate's pentagon Buff/Debuff badge or speech/reload bubble slices across or covers one end of a rear teammate's bar, infer and box the complete `[left_white_border .. right_white_border]` span.
+3. **Explicit Exclusions (Do NOT Label as `stu_h_bar`)**:
+   - **Tactical Support (T.S.) Vehicles, Summons & Cover**: e.g., `Iroha`'s `Toramaru` tank bar (`~92 px` wide — `1.7×` student bar width — with gold border and bottom yellow duration bar), `Utaha` turrets, `Peroro` decoys, and `Tsubaki`/`Shizuko` cover objects;
+   - **Raid Mechanics & Enemy Bars**: e.g., `Yesod` pink/blue lantern bars (`~60–76 px`), `Hieronymus` green/red relic lanterns, `Gregorius` choir, `Tiphareth` adds, and the top Boss HUD HP bar.
+
+### Three-Way Frame Policy: Smoke-Occluded Frames vs. `Skip Frame` vs. `0-Box Negative`
+
+Because `export_yolo_split.py` writes a single unified multi-class `.txt` file per frame and `QA-06_EMPTY_COMBAT_FN` rejects empty `COMBAT_HUD` frames, handle heavy occlusion and cut-in frames according to this three-way decision matrix:
+
+```mermaid
+flowchart TD
+  Frame["Candidate Frame (1280×720)"] --> CheckHUD{"Active COMBAT_HUD ?<br/>(Not a 2D EX cut-in / black transition)"}
+  CheckHUD -->|"No (0 character bodies AND 0 allied HP bars)"| ZeroNeg["Click [0-Box Negative]<br/>label_source = HUMAN_VERIFIED (2), 0 boxes<br/>Exports empty .txt to suppress 2D EX FPs"]
+  CheckHUD -->|"Yes"| CheckBody{"Visually identifiable<br/>3D student body features ?"}
+  CheckBody -->|"Yes (clear or partial occlusion)"| BoxBoth["Box visible student bodies (char_body)<br/>+ (if labeling bars in pass) all visible #12 stu_h_bar"]
+  CheckBody -->|"No (100% black smoke / whiteout flash hides bodies)"| CheckBar{"Pass includes #12 stu_h_bar AND<br/>overhead HP bars are visible on smoke ?"}
+  CheckBar -->|"Yes (e.g. yesod_b01 f=42 smoke)"| BarOnly["Box ONLY visible #12 stu_h_bar outer frames (0 char_body)<br/>Verify [V]: passes QA-06 & gives free char smoke Hard Negatives!"]
+  CheckBar -->|"No (character-only pass, or whiteout hides bars too)"| Skip["Click [Skip Frame]<br/>label_source = HUMAN_SKIP (3)<br/>Excluded from export so unlabeled bars never poison background"]
+```
+
+| Scene Condition | Annotator Action & `labels.pb` State | Exact Effect on `AI QA` & YOLO Training |
+| --- | --- | --- |
+| **100% Smoke Occludes Bodies, Overhead HP Bars Clearly Visible** (e.g., `yesod_b01 f=42` in a `stu_h_bar`-enabled pass) | **Box ONLY visible `#12 · stu_h_bar` full outer borders (`0` character boxes)** and verify (`[V]`, `HUMAN_VERIFIED = 2`) | `box_counts > 0` passes `QA-06` cleanly; in joint multi-class training, the frame supervises `stu_h_bar` recall on smoke while automatically providing high-value **smoke Hard Negatives** for every student character class |
+| **100% Smoke / Flash Occludes Bodies** (character-only labeling pass without `stu_h_bar`, or whiteout laser flash `f=28..35` washing out bars too) | Click **`Skip Frame`** (`label_source = HUMAN_SKIP (3)`) | Cleanly skipped by both `export_yolo_split.py` and `QA-01..07`; prevents visible unlabeled HP bars from being exported as false background negatives when `stu_h_bar` training is activated |
+| **Full-Screen 2D EX Live2D Cut-In / Transition** (`NO_HUD_ANIM`, where **`0` character bodies AND `0` allied HP bars** exist) | Click **`0-Box Negative`** (`label_source = HUMAN_VERIFIED (2)`, `valid_mask |= 0x10`, `0` boxes) | The **only** valid source of `0`-box negatives; never mark an active `COMBAT_HUD` smoke frame with visible HP bars as a `0-Box Negative` (triggers `QA-06_EMPTY_COMBAT_FN` error and poisons `stu_h_bar` recall) |
+
+### Annotator Workbench UI Workflow & `AI QA` Structural Geometry Gates
+
+- **Pinned `#12 · stu_h_bar` Quick-Select Pill & Hotkey (`H`)**: Below the `Squad Quick Slots (1–9)` bar in `AnnotationRightPanel`, a pinned **`#12 · stu_h_bar` pill** (single-key shortcut **`H`** when no text input is focused) mirrors squad-slot behavior—relabeling a selected box to `stu_h_bar` or arming `stu_h_bar` as the active drawing class. `CvatAnnotationCanvas` accepts ultra-thin `4–12 px`-tall HP-bar boxes smoothly during 4-point (`N`) and drag drawing with distinct visual color styling.
+- **Zoomed-Out Raid Chibi Relaxation & Dedicated `stu_h_bar` Geometry QA (`qa_and_views.py`, resolution-normalized to `1280×720`)**:
+  1. **Zoomed-Out Giant Boss Chibi Scale (`QA-05B_BOX_SCALE_DRIFT`)**: Distant raid cameras (`Yesod`, `Tiphareth` FRR) shrink valid tight chibi boxes to **`25–35 × 36–50 px`** (~`0.35×` of `82 × 123 px` mainline chibis). `QA-05B` relaxes the lower character threshold to **`>= 20 × 30 px`** so genuine raid chibis pass without false warnings while stray micro-clicks remain caught.
+  2. **Dedicated `#12 · stu_h_bar` Structural Geometry Checks (`QA-05C_HP_BAR_GEOMETRY`)**: Replaces blanket exemption with three structural checks (while exempting multi-instance anonymous `stu_h_bar` anchors from `QA-04B` singleton jump warnings):
+     - Aspect ratio `w_px / max(h_px, 1) < 3.0` or height `h_px > 20 px` (or `< 2.5 px`, character body or speech bubble mislabeled as `stu_h_bar`);
+     - Width `w_px < 34 px` (boxed only a partial green HP stub or badge-truncated half-bar rather than the full `[left_white_border .. right_white_border]` container);
+     - Width `w_px > 86 px` (boxed a `~92 px` `Toramaru` T.S. tank bar or Boss HUD bar).
+- **Coverage before joint export**. The missing-bar count only finds frames with non-bar boxes and no bars at all. Inspect the full image, identities and every bar outline. Use the [MCP and workbench calibration workflow](./battle-recorder) or exclude incomplete samples via `sample_ids`.
+
+---
+
+## 7. Procedural Multi-State Bar Synthesis & `640×384` Small-Box Training Recipe
+
+Manually drawing `4–6` ultra-thin HP bars across tens of thousands of frames would multiply annotation cost `4–6×` and introduce human right-edge jitter under badge occlusion. Production training combines **procedural UI-atlas synthesis, targeted real hard frames, and a 16:9 small-object regression recipe**:
+
+1. **Procedural UI-Atlas Multi-State Synthesis (`DeeperHealthBarsLeague` Paradigm) + `200–300` Real Hard Frames**:
+   - Composites pixel-exact `[left_white_border .. right_white_border]` allied HP bars (`45..74 px` wide across realistic camera zoom scales) onto clean BA combat backgrounds, randomizing green HP, **80%–100% pure-white shields**, depleted slate-gray troughs, Kurokage gray corrosion, **`V ≈ 90–95` EX-aiming dim passes**, and Y-sorted pentagon Buff/Debuff badges or speech bubbles cutting across the bar—while pasting unlabeled `~92 px` gold-framed T.S. tank bars and `~60–76 px` pink/blue/green raid lantern bars as hard-negative distractors, grounded by `200–300` human-verified real raid frames.
+2. **`640×384` (16:9 Rectangular Input) + `0.5 CIoU + 0.5 NWD` Small-Box Loss**:
+   - **Eliminating `43.75%` Black-Pad Compute Waste**: Replaces legacy `640×640` square padding (`640×360` active content + `280` black rows) with stride-32 aligned **`640×384` (16:9)** input (`8,400 -> 5,040` anchors, ~`40%` faster CPU inference, with training LetterBox and `BAAS_yolo.cpp` preprocessing aligned 1:1).
+   - **Sub-Stride-8 Bar Regression Stability**: Downsampling a `5–8 px` bar by `0.5×` into `640×384` yields a `2.5–4.0 px`-tall target (less than half of a single `P3` `stride = 8` cell, where a `1 px` vertical jitter drops standard IoU from `1.0` to `0.47`). Blending **`0.5 CIoU + 0.5 NWD` (Normalized Wasserstein Distance)** with center-prior TAL assignment stabilizes ultra-thin bar and `25×36 px` distant chibi regression while preserving identical ONNX output tensors, `GROUP_NMS = 0.50`, and `0` new operators for `BAAS_Cpp` Slim-ORT.
+
+---
+
+## 8. Offline Coarse-Grained Locator Model Specification (Generic `student` Pre-Labeler)
+
+When expanding datasets to newly released students and fresh raid recordings (for example, the initial `26` CN sessions cover dozens of students absent from the current production checkpoint), relying solely on low-threshold `agnostic_fallback_conf` from a fine-grained model suffers low recall on **unseen characters**, whereas free-form multimodal VLM bounding-box regression produces loose edges that struggle to satisfy BAAS's tight visible-silhouette rules—including visible halo, hair, torso/shoe soles, and visible held weapons and protruding gun barrels, while strictly excluding HP bars, UI emoji/reload bubbles, damage numbers, ground shadows, muzzle/skill VFX, and adjacent teammates. The training pipeline therefore enforces a **dual-track decoupled architecture: a production fine-grained recognizer plus a separate offline coarse-grained locator**.
+
+### Role & Strict Dual-Track Separation (Never Add `person` / `student` Inside the Production Multi-Class Model)
+
+- **Exclusive Offline Role**: The coarse-grained locator is **strictly an offline pre-labeling helper** (feeding high-recall, spec-tight `tier_b` proposals into `YoloModelManager` / `baas-annotator` for unseen students). It is **never** registered in `battle_recordings/yolo_classes.yaml`, **never** merged into the `BAAS_Cpp` runtime production detector, and **never** locked in `BAAS_Cpp/resources.lock.json`.
+- **Why a Duplicate `person` / `student` Superclass Breaks Single-Model Multi-Class YOLO**:
+  1. **TAL Positive-Assignment Conflict During Training**: Ultralytics YOLOv8 / YOLO11 `TaskAlignedAssigner` (`select_highest_overlaps`) enforces **strictly 1 GT box per anchor** and builds `one_hot` classification targets. Duplicating a character box with identical coordinates (`IoU = 1.0`) as both a specific student (e.g., `Mika`) and `person` makes `overlaps.argmax` deterministically assign every anchor to whichever GT appears first, starving the other class to ~0 recall; even with jitter or shuffled ordering, co-located pixels receive contradictory BCE supervision (`Mika=1, person=0` vs. `Mika=0, person=1`), degrading both heads.
+  2. **Single-Label Inference Decoding Swallows Student IDs**: `BAAS_Yolo_v8` (`GROUP_NMS`, `WHOLE_NMS`, and `NO_NMS` in `BAAS_yolo.cpp`) and `YoloModelManager` pick a **single `argmax` class per anchor** (`cv::minMaxLoc`). Because a pooled `person` channel has `10–50×` more positives than any individual student, its confidence routinely outranks specific students under VFX occlusion or alt costumes—swallowing the true student ID or suppressing it under `WHOLE_NMS`.
+  3. **Registry & Metric Contamination**: Injecting a synthetic superclass breaks the 1:1 alignment between `yolo_classes.yaml` and SchaleDB `en_name`, skews macro-averaged validation `mAP` checkpoint selection, and bloats runtime `[1, 4 + nc, N]` output tensors.
+
+### Sample Taxonomy & Derived Export Remapping Rules
+
+The coarse-grained training set **maintains zero separate annotation copies**; it is streamed on demand from the same `.mcap + labels.pb` SSOT via a planned coarse-locator export mode in `export_yolo_split.py` / `baas-annotator export-yolo` with its own auditable `export_manifest.json`:
+
+<Callout type="warn" title="Never Enable Blind Ultralytics single_cls=True on Raw Multi-Class Exports">
+  Root `yolo_classes.yaml` mixes allied striker bodies (`0..11, 14..16, 17+`), ultra-thin UI anchors (`12: stu_h_bar`), and raid bosses (`13: Nighttime Nero`). Collapsing every label indiscriminately with `single_cls=True` merges `5×55 px` HP bars and giant bosses into the student body class, destroying scale priors and unknown-student localization semantics. Always remap via explicit semantic whitelists.
+</Callout>
+
+| Coarse Export Channel | Source Class Remapping Rule (by Canonical Name) | Frequency Gate & Inclusion Criteria | Semantic Role & Handling |
+| --- | --- | --- | --- |
+| **`0: student`** (Mandatory Core) | All allied striker body boxes (`char_body`) whose canonical name matches SchaleDB `students_index_5lang.json` remap to `0` | **Zero tail floor (effective `min_boxes = 1`)**: even brand-new or rare students with only a few labeled boxes contribute valid positives | Learns cross-character 3D chibi silhouette, head-to-body ratio, halo, and stance priors that generalize to unseen students |
+| **`1: stu_h_bar`** (Conditional Joint) | Exact match to `#12 · stu_h_bar` full physical outer borders | **Enabled ONLY when all selected `sample_ids` have complete HP-bar backfill** (`frames_missing_hp_bars_with_chars == 0`); otherwise omitted for a pure `0: student` export | Prevents thousands of unlabeled visible HP bars on legacy character-only sessions from becoming toxic background negatives while enabling single-pass student + bar pre-labeling on bar-complete subsets |
+| **Explicitly Excluded Non-Student Entities** (Never Merged into `student`) | Bosses / enemy units (e.g., `13: Nighttime Nero`), T.S. vehicles (`Toramaru`), summons/cover, and raid mechanic lanterns | Stripped from box annotations **while keeping the frame** during `student` export (acting as true background negatives for `student`); if boss pre-labeling is needed later, allocate a separate coarse `boss` class rather than merging into `student` | Because bosses and summons are genuinely not students, leaving them unboxed teaches the `student` locator to suppress false positives on non-student targets |
+
+### Sample Eligibility, Anti-Contamination & Training / Evaluation Recipe
+
+1. **Full-Squad Coverage Gate (Never Feed Partially Labeled Frames)**:
+   - Export only `HUMAN_VERIFIED (2)` frames where **every visible (non-heavily-occluded) allied striker on screen is boxed**. Never include partially annotated frames where known squadmates were boxed while unseen squadmates on screen were left unboxed—otherwise visible unseen students are penalized as background, collapsing unseen-character recall.
+   - **Heavy Smoke & `0`-Box Negatives Follow Section 6**:
+     - `NO_HUD_ANIM` 2D EX cut-ins / transitions (`0` confirmed boxes) remain empty `.txt` pure negatives;
+     - Verified `100%`-smoke frames carrying visible `#12 · stu_h_bar` boxes (`0` character bodies) serve as `stu_h_bar` positives + `student` smoke hard negatives in joint coarse exports, and as empty `.txt` smoke hard negatives in `student`-only exports (never interpolate invisible bodies);
+     - `HUMAN_SKIP (3)` and unverified draft frames are always excluded.
+2. **Appearance-Invariant Training Recipe**:
+   - Use **`640×384` (16:9 rectangular input)** aligned with production preprocessing (plus Section 7's **`0.5 CIoU + 0.5 NWD`** loss when jointly exporting `stu_h_bar`).
+   - **Stronger Color Augmentation (`hsv_h` / `hsv_s` / `hsv_v`)**: Because the coarse locator does not identify characters by hair or outfit color, increasing HSV jitter alongside Mosaic/Scale augmentation discourages memorizing known palettes and forces reliance on universal 3D chibi geometry and halo structure.
+3. **Unseen-Student Holdout Validation**:
+   - Alongside standard per-sample temporal-tail `val` splits (`--val-ratio 0.15`), evaluate coarse locator checkpoints on a dedicated **Unseen-Student Holdout** set (sessions/characters completely absent from training) to directly measure zero-shot Recall and box tightness (IoU / pixel error) on newly released characters.
+
+### Offline Pre-Labeling Flywheel (Coarse Localization + Fine Recognition + `formation` Prior)
+
+```mermaid
+flowchart LR
+  Frame["Target Combat Frame (1280×720)<br/>+ SampleMetadata.formation"] --> Fine["Production Fine-Grained .onnx<br/>In-Formation Known Students → Tier-A"]
+  Frame --> Coarse["Offline Coarse Locator .onnx<br/>(0: student, optional 1: stu_h_bar)"]
+  Fine --> Merge["IoU Deduplication (YoloModelManager)"]
+  Coarse -->|"Suppress boxes already covered by Tier-A"| Merge
+  Merge --> TierB["Unmatched student Boxes → High-Recall Tier-B Proposals"]
+  TierB --> ID["Tiny-Candidate Identity Assignment<br/>1–3 Remaining Unassigned formation Students<br/>+ SchaleDB Reference Portraits / VLM Choice / 4-DoF Tracking"]
+  ID --> Draft["Write AUTO_PRELABEL (1) or Stage ai_review.json<br/>Human Frame-by-Frame Verification → HUMAN_VERIFIED (2)"]
+```
+
+- In this decoupled loop, **unseen students receive spec-compliant BAAS bounding boxes directly from the coarse YOLO locator**, while VLM or human reviewers only solve a tiny multiple-choice identity assignment among the remaining unassigned `formation` students—avoiding VLM box-regression drift and feeding verified frames cleanly back into both next-generation fine-grained and coarse-grained checkpoints.

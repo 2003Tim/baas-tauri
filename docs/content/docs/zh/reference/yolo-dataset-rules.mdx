@@ -1,0 +1,319 @@
+---
+title: BAAS YOLO 数据集规则
+description: BAAS 战斗录制与 YOLO 角色检测数据集的单一事实源、分布式词表收敛、紧凑训练导出、假阴性防污染门禁与人机协同安全规范。
+---
+
+本页定义 **BAAS 战斗录制与 YOLO 检测数据集**（ModelScope `Pur1fy/BAAS-Dataset`）在分布式标注、全局类别演进、紧凑训练集导出、`BAAS_Cpp` 推理闭环以及 AI 辅助标注/质检中的强制工程规范。关于录制器构建与 MCAP 底层二进制布局，见[战斗数据录制器与 ROS 2 MCAP 工具链](./battle-recorder)；关于双轨模型选型、2.5D 数据增强、Slurm 排队训练、Loss 诊断与多方式量化评估，见[BAAS YOLO 模型训练、Slurm 编排与量化评估规范](./yolo-training)；关于 `BAAS_Cpp` 运行时消费路径，见[BAAS_Cpp 架构与执行上下文规范](./cpp-architecture)。
+
+<Callout type="warn" title="三条核心铁律（任何工具与贡献者不可违反）">
+  1. **存储层按名称对齐、只增不删**：每个 `labels.pb` 以内置 `yolo_class_names[yolo_cls[i]]` 字符串为语义真源；不同标注者离线新增的 `17+` 尾部类别顺序允许不一致，入库/同步时统一按规范名称向根目录 `yolo_classes.yaml`（`0..16` 永久冻结）追加并自动重映射。
+  2. **导出层按频次紧凑化、严防假阴性污染**：生产细粒度训练导出**严禁**将 `0` 框或极少样本长尾类别写入 YOLO `data.yaml`，必须过滤并重排为紧凑 `0..K-1` 训练 ID；凡含被过滤稀有类别目标框的帧默认**整帧剔除（`drop_frame`）**，绝不能当作背景负样本喂给模型。
+  3. **生产细粒度识别与离线粗分类预标严格双轨解耦**：**严禁**在生产细粒度多类模型或 `yolo_classes.yaml` 中叠加 `person` / `student` 等通用超类（避免 TAL 单 GT 分配冲突与 `BAAS_Cpp` 逐 Anchor `argmax` 吞噬具体角色）；用于未知/新角色预标注的粗分类定位器必须从同一份真源**派生导出、独立训练、仅离线消费**（详见第 8 节）。
+</Callout>
+
+## 1. 单一事实源（SSOT）与分层产物架构
+
+战斗数据集以 **ModelScope `Pur1fy/BAAS-Dataset`（`master` 分支）** 为唯一主线事实源（原 Hugging Face `Pur1fy/BlueArchive-YOLO-CharacterDetection-dataset` 的 `legacy-yolo-v1` 标签仅作为历史静态归档冻结保留；同仓的 `cost_benchmark/` 独立存放 8 个日服费用检测评测 MCAP 与逐帧真值索引，与 `battle_recordings/` YOLO 录制及标注台解耦，详见[自动战斗与识别开发](./auto-fight-dev)）。所有 YOLO 训练集目录均为按需流式生成的**临时构建产物**，禁止直接手工维护散装 `images/*.png + labels/*.txt` 作为主数据源。
+
+| 文件路径（位于 `battle_recordings/`） | 可变性 | Git LFS | 权威职责 |
+| --- | --- | :---: | --- |
+| `samples/<sample_id>/<sample_id>_0.mcap` | **不可变** | 是 | `1280×720` 无损 PNG 帧流（ROS 2 CDR1）+ Footer 内嵌 `baas/sample_meta.pb` 与 `baas/timeline_index.pb`（支持 `mmap` O(1) 随机读帧与 `ref_frame` 静帧去重） |
+| `samples/<sample_id>/metadata.yaml` | **不可变** | 否 | 标准 `rosbag2` 元数据，镜像 `baas.formation`、帧数、去重实体数、槽位数与延迟指标 |
+| `samples/<sample_id>/labels.pb` | **可变（核心真源）** | 是 | `baas.recording.v1.BattleLabelTable` 列式标注表（逐帧 `label_source`、`valid_mask`、HUD 标量、CSR 压缩 YOLO 框与快照词表 `yolo_class_names`） |
+| `samples/<sample_id>/ai_review.json` | **可变（可选侧车）** | 否 | `baas.ai_review.v1` AI 质检问题单与针对人工已审帧的暂存修改提案（绑定 `label_sha256` 与局部切片框摘要 `anchor_frame_box_digest`） |
+| `yolo_classes.yaml` | **仅尾部追加** | 否 | 全局规范类别注册表（`0..16` 与历史模型永久冻结对齐，新角色/实体严格从 `17` 起顺延追加） |
+| `annotation_tasks.json` | **可变（同步派生）** | 否 | 各录制会话的工作流状态（`raw` / `prelabeled` / `annotating` / `annotated` / `submitted` / `rework` / `approved`）、数据集划分与 `label_sha256` |
+| `manifest.parquet` / `tables/{class,mode}_stats.parquet` / `dataset_index.pb` | **只读派生视图** | 是 | 由 `sync_battle_index.py` 原子重建的轻量全局进度表（总计约 `40 KB`），供前端远程看板与缺口查询免下载 `.mcap` 直接读取 |
+
+### 零 MCAP 骨架同步与防误删保护
+
+- **按需拉取**：标注端先执行 `pull-skeleton` 拉取全部非 `.mcap` 骨架文件（`manifest.parquet`、`yolo_classes.yaml`、`annotation_tasks.json` 及全部 `samples/*/{metadata.yaml,labels.pb}`，当前 27 个会话仅约 `161 KiB`），再仅对当前待标注的单个 `<sample_id>` 按需拉取 `.mcap`。
+- **局部缓存防缩水门禁**：`sync_battle_index.py` 支持在本地缺失未拉取会话 `.mcap` 时，基于 `metadata.yaml + manifest.parquet + dataset_index.pb + labels.pb` 精确重建全部 27 会话统计；若检测到解析出的会话集合少于既有 `manifest.parquet`（除非显式传入 `--allow-prune`），立即中止并返回 `409 PARTIAL_CACHE_SYNC_BLOCKED`，彻底杜绝单样本缓存覆盖远端全量索引。
+- **增量原子推送**：向 ModelScope 推送标注时，仅将更新后的 `labels.pb` 与重建的 6 个根级索引/统计文件（约 `113 KB`）拷入临时目录原子提交，**零 `.mcap` 扫描与重传**，并在提交前校验远端目标 `labels.pb` 的 SHA-256（若他人并发更新了其他样本则自动拉取骨架重算合并；若同一 `labels.pb` 冲突则返回 `409`）。
+
+---
+
+## 2. 类别命名标准与分布式 `labels.pb` 词表收敛协议
+
+### 规范命名准则
+
+1. **学生角色命名**：统一采用 SchaleDB 多语言目录（`students_index_5lang.json`，共 284 名学生）中的规范英文标识 **`en_name`**，区分大小写、括号与特殊符号，例如 `Hina (Dress)`、`Hoshino (Swimsuit)`、`Hoshino (Armed)`、`Shiroko*Terror`、`Mari (Pop Idol)`。双形态角色（如临战星野 `10098` 防御型与 `10099` 攻击型）统一归并为同一检测类名 `Hoshino (Armed)`。
+2. **历史冻结区间（`0..16`）**：`yolo_classes.yaml` 中 `0..16` 号 ID（含 `0: Aris (Maid)` 至 `16: Kazusa`，以及当前 `0` 框预留位 `10: Kayoko (New Year)` 与 `12: stu_h_bar`）与存量 `BAAS_Cpp` `best.onnx` 严格绑定，**永久禁止重编号、改名或删除**。
+3. **存储层永久保留**：任何已录入的合法类别，即便当前总框数很少或暂时为 `0`，在 `yolo_classes.yaml` 与 `labels.pb` 中均永久保留，不在存储层做破坏性删类。
+
+### 分布式离线标注自由度与自动收敛
+
+多人或多 AI Agent 在不同机器上离线标注新角色时，无须事先抢占全局整数 ID：
+
+```mermaid
+flowchart LR
+  UA["标注者 A 本地 labels.pb<br/>0..16 + 17: Hina (Dress)"] --> Sync["打开样本 / sync_battle_index.py / 推送前收敛"]
+  UB["标注者 B 本地 labels.pb<br/>0..16 + 17: Shiroko*Terror"] --> Sync
+  Root["根 yolo_classes.yaml (SSOT)<br/>0..16 冻结 + 按序追加:<br/>17: Hina (Dress)<br/>18: Shiroko*Terror"] --> Sync
+  Sync -->|"lut[local_id] = global_id[name]<br/>O(N) 向量化重映射并原子回写"| OutB["收敛后 B 的 labels.pb<br/>yolo_cls: 17 → 18<br/>yolo_class_names 与根表一致"]
+```
+
+- **自包含语义真源**：每次保存 `labels.pb` 时均写入当时的 `BattleLabelTable.yolo_class_names`。任意框 `i` 的真实类别语义由 **`labels.yolo_class_names[yolo_cls[i]]`** 唯一决定（仅当历史旧文件 `yolo_class_names` 为空时回退按根 `yolo_classes.yaml` 解释）。
+- **允许尾部顺序分叉**：**严禁**因某个 `labels.pb` 的 `yolo_class_names` 尾部（`17+`）顺序与根 `yolo_classes.yaml` 不同而报错拒绝加载。单文件仅校验：类名非空、单表内无重复类名，且全部 `yolo_cls[i]` 落在 `[0, len(effective_classes))` 范围内。
+- **词表收敛**。标注工作区打开样本默认只在内存中按名称对齐。显式执行索引同步、推送或原地规范化时，按以下步骤保存。
+  1. 扫描所有 `labels.pb` 的 `yolo_class_names`（必要时通过 SchaleDB 别名表归一化为规范 `en_name`），将尚未收录的新类名按确定性顺序追加至根 `yolo_classes.yaml` 尾部（`17, 18, ...`）。
+  2. 对任何 `yolo_class_names != global_yolo_classes` 的 `labels.pb`，构造映射表 `lut[local_id] = global_id[local_names[local_id]]`，在 `O(N)` 时间内向量化重写 `yolo_cls[]`、同步更新 `yolo_class_names = global_yolo_classes`，并通过 `.pb.tmp` + `fsync` + `os.replace` 原子回写（仅只读校验模式 `--check-only` / `canonicalize_in_place=False` 不改写磁盘）。
+
+---
+
+## 3. 紧凑 YOLO 训练集导出与稀有类过滤规则
+
+存储层追求「全量历史无损保留」，而 YOLO 模型训练导出层追求「高信噪比与紧凑张量」。使用 `export_yolo_split.py`、伴生服务 `POST /api/v1/export/yolo` 或 MCP `export_yolo_dataset` 导出训练数据时，**必须执行频次过滤与连续 ID 紧凑重排（`0..K-1`）**。
+
+### 为什么绝不向 YOLO 训练导出 `0` 框或极少样本类别
+
+1. **稀释 TAL 正负样本分配与分类梯度**：YOLOv8 / YOLOv11 的 Task-Aligned Assigner（TAL）与 BCE 分类头在每帧 `8,400` 个 Anchor 上计算损失。`0` 框空通道或仅有寥寥数框的长尾类只能提供全负梯度，既拖慢收敛又压低有效类别的置信度校准。
+2. **加剧同角色换装（Alt）视觉混淆**：蔚蓝档案（碧蓝档案）存在大量同底模换装同场出战（如 `Ui` 与 `Ui (Swimsuit)`、`Hoshino (Swimsuit)` 与 `Hoshino (Armed)`、`Aris` 与 `Aris (Maid)`）。样本不足（如 `< 50` 框）的换装类缺乏多朝向与技能特效覆盖，极易与高样本本体产生分类边界震荡。
+3. **扭曲验证集 `mAP` 与最优权重选择**：Ultralytics 默认按所有注册类别等权平均计算验证集 `mAP@50:95`。一个在验证集里仅有 2–3 个框的长尾类会产生高达 `±0.10` 的随机波动，导致早停与 `best.pt` / `best.onnx` 选错 Epoch。
+4. **膨胀 `BAAS_Cpp` 实时推理张量开销**：`BAAS_Yolo_v8` 输出维度为 `[1, 4 + nc, 8400]`。剔除数十个尚未标够样本的空置类别通道，可直接缩减 ONNX Runtime 输出内存带宽与逐 Anchor `minMaxLoc` / NMS 扫描耗时。
+
+### 频次过滤与 `0..K-1` 紧凑映射参数
+
+| 参数（CLI / REST & MCP） | 默认值 | 行为说明 |
+| --- | --- | --- |
+| `--min-boxes` / `min_boxes` | UI / 生产接口默认 **`50`**（底层 CLI 兼容默认 `1`） | 仅保留在去重可导出帧（按 `TimelineIndex.ref_frame` 实体去重）中总框数 `boxes >= min_boxes` 的类别；设为 `1` 时仅剔除 `0` 框空类（如 `10`、`12`） |
+| `--min-frames` / `min_frames` | `0` | 仅保留出现过的去重帧数 `frames >= min_frames` 的类别（防止单一静止长镜头刷满框数但缺乏场景多样性） |
+| `--only-verified` / `only_verified` | **`true`** | 生产导出只允许人工已核验标签，含确认的真实零框负样本。 |
+| `--val-ratio` / `val_ratio` | `0.15` | 按**单样本时间尾部连续切分**划分 `train` 与 `val`，严禁对 30 FPS 相邻帧做随机打散切分以免近似帧跨集数据泄漏 |
+| `--keep-empty-classes` | `false` | 仅用于特殊 Schema 调试；常规训练严禁开启 |
+
+通过门槛的 `K` 个活跃类别按全局 ID 升序重新分配紧凑连续训练 ID **`0 .. K-1`**，写入导出的 `data.yaml`（`nc: K`），并同步生成审计清单 **`export_manifest.json`**：
+
+```json
+{
+  "schema": "baas.yolo_export_manifest.v1",
+  "min_boxes": 50,
+  "min_frames": 0,
+  "only_verified": true,
+  "excluded_box_policy": "drop_frame",
+  "included_classes": [
+    { "train_id": 0, "global_id": 0, "name": "Aris (Maid)", "boxes": 117, "frames": 117 },
+    { "train_id": 1, "global_id": 1, "name": "Aru", "boxes": 137, "frames": 132 }
+  ],
+  "excluded_classes": [
+    { "global_id": 10, "name": "Kayoko (New Year)", "boxes": 0, "frames": 0 },
+    { "global_id": 17, "name": "Hina (Dress)", "boxes": 18, "frames": 18 }
+  ],
+  "exported_train_frames": 629,
+  "exported_val_frames": 111,
+  "exported_negative_frames": 1,
+  "dropped_contaminated_frames": 18
+}
+```
+
+---
+
+## 4. 稀有类假阴性防污染门禁（`--excluded-box-policy`）
+
+当某类别因 `0 < boxes < min_boxes`（例如刚标了 18 框的 `Hina (Dress)`）被排除出本次 `data.yaml` 时，**如何处理画面中实际站着该角色小人的帧**直接决定检测器召回率上限：
+
+```mermaid
+flowchart TD
+  F["去重候选帧 (label_source 达标且 valid_mask 含 0x10)"] --> Q0{"原始框数 == 0 ?"}
+  Q0 -->|"是 (如 2D EX 动画特写)"| Neg["保留为真实 0 框纯负样本<br/>写出空 .txt 抑制假阳性"]
+  Q0 -->|"否 (画面含 ≥1 个已标角色框)"| Q1{"是否包含被过滤的<br/>稀有类框 (< min_boxes) ?"}
+  Q1 -->|"否 (全部框属于活跃类 0..K-1)"| KeepAll["正常导出图像与重映射后的 0..K-1 标签"]
+  Q1 -->|"是"| Pol{"--excluded-box-policy"}
+  Pol -->|"drop_frame (默认 / 强制推荐)"| Drop["整帧跳过不导出<br/>计入 dropped_contaminated_frames"]
+  Pol -->|"strip_box (可选局部保留)"| Strip{"剥离稀有框后<br/>剩余活跃框数 > 0 ?"}
+  Strip -->|"是"| KeepRem["仅导出剩余活跃类框"]
+  Strip -->|"否 (剩 0 框)"| Drop2["强制整帧跳过!<br/>严禁退化为伪造 0 框负样本"]
+```
+
+| 策略 / 场景 | 处理规则 | 工程依据 |
+| --- | --- | --- |
+| **`drop_frame`（默认且生产必选）** | 只要该帧含有 `>= 1` 个被本次阈值过滤掉的稀有类目标框，**整帧不导出**（计入 `dropped_contaminated_frames`） | 若把画面中清晰可见却未给框的 3D Q 版角色当作背景区域训练，YOLO 会学到「压制 Q 版小人通用轮廓/光环特征」，造成全局漏检率飙升 |
+| **`strip_box`（受控可选）** | 仅删去稀有类框并保留同帧内已达标的其他角色框；**但若剥离后该帧变成 `0` 框，仍强制整帧丢弃** | 仅在混合配队帧极度稀缺时按需启用；硬底线保证任何原本有目标的帧绝不会被篡改成全空背景负样本 |
+| **真实 `0` 框纯负样本保留** | 原始标注即确认为 `0` 框（`original_box_count == 0` 且 `valid_mask & 0x10 != 0`，**仅限**全屏 2D EX Live2D 技能特写等**既无角色身体又无头顶血条**的非战斗 HUD 帧）**完整保留导出为空 `.txt`** | 训练模型在 EX 技能特写与过场切换期间稳定输出 `0` 框，消除 2D 立绘误检（浓烟战斗帧规范见第 6 节） |
+
+### 命令行与 HTTP / MCP 导出示例
+
+```powershell
+# 1. Python 脚本直接导出紧凑黄金训练集（过滤 < 50 框稀有类并整帧防污染）
+uv run --project D:\github\BAAS_Cpp\apps\tools\battle_recorder\python `
+  python D:\github\BAAS_Cpp\apps\tools\battle_recorder\python\export_yolo_split.py `
+  --samples-root D:\github\datasets\baas_autofight_v2\samples `
+  --output-dir D:\tmp\yolo_export_k `
+  --min-boxes 50 `
+  --min-frames 0 `
+  --excluded-box-policy drop_frame `
+  --val-ratio 0.15 `
+  --only-verified
+
+# 2. 伴生 CLI 一键确定性 JSON 导出（供自动化训练流水线与 AI Agent 调用）
+uv run --project D:\github\BAAS_Cpp\apps\tools\battle_recorder\python `
+  baas-annotator export-yolo `
+  --battle-root D:\github\datasets\baas_autofight_v2 `
+  --output-dir D:\tmp\yolo_export_k `
+  --min-boxes 50 `
+  --excluded-box-policy drop_frame `
+  --only-verified `
+  --json
+```
+
+---
+
+## 5. C++ 推理与辅助预标注的名称闭环及人机安全边界
+
+### 紧凑模型在 `BAAS_Cpp` 与 `YoloModelManager` 中的零漂移往返
+
+1. **`BAAS_Cpp` 运行时按类名绑定**：`ObjectPositionUpdater`（`apps/BAAS/src/module/auto_fight/screenshot_data/ObjectPositionUpdater.cpp`）与 `BAAS_Yolo_v8` 加载 `best.onnx` 同目录配套的紧凑 `data.yaml`（`0..K-1`），工作流引擎始终按**规范角色类名字符串**查找模型通道下标，不硬编码全局类别 ID。因此用紧凑 `data.yaml` 训练导出的 `.onnx` + `data.yaml` 可直接投入 `BAAS_Cpp` 使用。
+2. **新权重反哺预标注（名称重映射闭环）**：将任意紧凑训练产出的 `.onnx`（无论是 `15` 类、`28` 类还是 `60` 类，读取配套 `data.yaml` 或 Ultralytics 内嵌的 `onnx.metadata_props["names"]`）注册回标注伴生服务的 `YoloModelManager` 后，预标注器严格按**规范类名字符串**将模型输出的紧凑 `train_id (0..K-1)` 映射回数据集根 `yolo_classes.yaml` 的全局 ID，彻底消除子集训练与全局存储之间的类别错位。
+
+### `label_source` 真值分级与 AI 写保护红线
+
+| `label_source` 值 | 枚举名 | 允许写入主体 | 训练与覆盖保护规则 |
+| :---: | --- | --- | --- |
+| `0` | `UNLABELED` | 初始化 / 重置 | 未标注帧，`--only-verified` 与默认有标签导出均跳过 |
+| `1` | `AUTO_PRELABEL` | AI Agent / YOLO `.onnx` / Gemini & GPT 视觉定位 / 光流追踪 | 机器预标注初稿；允许后续 AI 迭代覆盖或由人工一键核验升格为 `2` |
+| `2` | `HUMAN_VERIFIED` | **仅限人工 UI（`actor="human_ui"`）** | 人工确认的黄金真值（含 `0` 框负样本）；**AI 严禁覆盖、删除或自行将帧标为 `2`** |
+| `3` | `HUMAN_SKIP` | **仅限人工 UI（`actor="human_ui"`）** | 人工显式剔除的异常/模糊过渡帧；导出与 AI 预标注一律跳过 |
+
+<Callout type="info" title="AI 辅助标注与自动化 QA 的非破坏性协同">
+  - **人工核验**。辅助预标为草稿，已核验帧只接收建议，已跳过帧不改。标注台逐框展示原图和估计，检查整帧后分别确认学生与血条。旧批量采纳和 MCP 自批均被拒绝。版本变化需重新核对。详见[标注工具手册](./battle-recorder)。
+  - **AI 自动建类门禁（`FORMATION_PRIOR_REQUIRED`）**：AI Agent 仅允许为**同时存在于 SchaleDB 索引与当前数据集 `SampleMetadata.formation` 配队元数据**中的学生（以及内置通用结构类 `stu_h_bar`）自动向 `yolo_classes.yaml` 追加/写入类别；Boss、召唤载具或配队外实体必须暂存为提案交由人工 UI 审核确认后方可注册，防止模型幻觉污染只增不删的全局词表。
+</Callout>
+
+---
+
+## 6. 重度特效遮挡与 `#12 · stu_h_bar`（学生血条锚点）标注规范
+
+在总力战与制约解除决战（如耶索德 `Yesod` 激光爆炸黑烟、Boss 3D 巨拳砸地、提菲瑞 `Tiphareth` 6 前排混战）中，3D 粒子特效经常在长达 `0.67–1.03 s`（30 FPS 下连续 `20–31` 帧）的窗口内将前排学生的 3D 身体网格 **100% 彻底遮蔽**，仅剩渲染在 Unity 屏幕空间 UI 画布层（Screen-Space Overlay）上的头顶血条与状态图标浮于浓烟之上。针对离线单帧检测训练集与在线时序追踪器的本质差异，所有贡献者与自动化工具必须严格遵守以下解耦规范（运行时追踪与退场判定消费逻辑详见[自动战斗与识别开发](./auto-fight-dev)）：
+
+<Callout type="warn" title="严禁对 100% 浓烟遮挡的角色身体（char_body）做血条插值回灌">
+  Ultralytics YOLOv8 / YOLO11 是**无时序记忆的单帧卷积检测器**。当角色身体像素被不透明黑烟或爆炸白光 100% 吞没时，框内仅剩均匀烟雾纹理与同质化通用绿条。若利用血条位移或前后帧关键帧插值在黑烟帧上强行写入特定学生（如 `Hina (Dress)`、`Mika`）的身体正样本框，Task-Aligned Assigner（TAL）会将「黑烟 + 通用血条」直接绑定到具体学生分类通道，造成严重的**特征毒化（Feature Poisoning）**——既诱导模型在所有 Boss 烟雾特效上爆发角色假阳性幻觉，又破坏不同学生之间的精细分类边界。角色身体框（`char_body`）**仅在肉眼可辨识学生躯干/头部/光环/武器局部特征时绘制**，须紧贴可见轮廓（含可见光环、头发、躯干/鞋底及可见手持武器与伸出枪管），严禁将头顶血条、UI 气泡、伤害数字或粒子特效包入角色身体框内。若未来离线多目标追踪（MOT）评测基准需存储跨浓烟完整真值轨迹，必须写入独立的 `track_only` 评测层并在 `export_yolo_split.py` 单帧导出时严格剔除。
+</Callout>
+
+### 学生身体框（`char_body`）可见轮廓标注口径与复核要点
+
+所有学生身体框（`char_body`）统一采用「**紧贴可见轮廓（含可见手持武器/枪管）、严控非角色 UI 与特效溢出**」口径：
+
+1. **必须完整包含的可见轮廓**：可见**光环**、**头发**、**躯干/四肢/鞋底**，以及**可见手持武器与伸出枪管**。四条框边紧贴角色与手持武器的最外缘像素，不留大块空白背景。
+2. **严格排除的外部元素**：头顶血条（`#12 · stu_h_bar`）、**UI 表情/状态气泡**（笑脸、感叹号、换弹泡、台词泡等）、**伤害数字**、**地面投影**、**枪口火焰与技能粒子特效**，以及**邻近队友**。
+3. **人工核验与边界防呆要点**：
+   - **多人近身重叠**：每位可见学生各自独立贴合自身可见轮廓（邻近框可合法交叉重叠），严禁将贴身队友合并为单一大框，也不可因边缘交叉而截断己方可见肢体或手持武器。
+   - **UI 气泡与血条贴边**：当笑脸/换弹泡或 `stu_h_bar` 紧贴头顶光环、发梢或枪身上沿时，框边须止于角色与武器外沿，不得顺带吞入气泡或血条。
+   - **强光/爆炸特效帧 `DEL` 防呆**：在激光、爆炸白光或密集粒子刷屏帧中，只要仍可辨识角色局部躯干、光环或武器轮廓，即按当前可见区域保留紧贴框，**切勿因画面发白或局部刺眼顺手按 `DEL` 误删**（否则制造严重假阴性）；仅当 100% 浓烟或白光彻底吞没无法辨识身体时，才按下方三态判定表仅留可见血条或标记 `HUMAN_SKIP (3)`。
+
+### `#12 · stu_h_bar` 完整物理外框标注准则
+
+`yolo_classes.yaml` 已在历史冻结区间永久预留 **`12: stu_h_bar`**（前排学生头顶血条结构锚点）。激活该类别进行标注时，必须遵循「**锁死完整物理外框、多状态合一、严控非学生干扰条**」三项标准：
+
+1. **严格贴合 `[左白框 .. 右白框]` 完整物理外框（严禁只框残血绿段）**：
+   - 在 `1280×720` 标准画面下，前排学生血条外框尺寸随关卡相机焦距在 **`~45–72 × 5–10 px`** 范围内动态缩放（主线/特别委托近景约 `70–74 × 7–9 px`，耶索德总力战远景约 `51–62 × 5–7 px`，制约解除决战 6 前排远景约 `45–60 × 4–6 px`；叠加护盾子条时总高可达 `~11–12 px`）。
+   - 无论当前角色残血、套盾还是右端被邻位队友图标半遮挡，标注框**必须完整包住从左端 `1 px` 浅灰白外边框到右端 `1 px` 浅灰白外边框的全长容器**。若仅框选左侧剩余绿色血段（例如 27% 残血仅框左侧 `15 px`），框中心 `cx` 会向左产生高达 **`-20 ~ -25 px` 的系统性漂移**，导致运行时瞄准射线直接脱靶。
+   - **禁止纵向过度外扩（保障叠条 `GROUP_NMS = 0.50` 存活率）**：上下边缘紧贴物理白框（及护盾上沿）即可，切勿人为外扩至 `14+ px` 高度；否则当前排两名学生纵向紧贴叠条（如 `dx = 4–18 px, dy = 5–7 px`）时，过高的框会导致两框 `IoU > 0.45` 而被同类别 `GROUP_NMS = 0.50` 误删。
+2. **单一类别覆盖全部游戏内学生血条视觉状态**：
+   - **常规绿血与残血变色**：满血黄绿填充（`HSV ≈ [37, 248, 242]`）及低血量黄/橙/红色过渡填充；
+   - **护盾白化（`护盾`）**：右侧或上层叠加的高亮无彩纯白/淡青护盾段（`S < 12, V ≈ 230–240`，即使残血套大盾致条内 80%–100% 像素全白、零绿色像素，仍标为同一 `stu_h_bar` 完整外框）；
+   - **三类「灰色血」状态**：① 扣血后的板岩灰空血底槽（`HSV ≈ [110, 32, 152]`）；② Boss 机制侵蚀最大生命值的灰白段（如猫鬼黑影 `Kurokage`「猫鬼的威压」）；③ **EX 选牌瞄准暗屏灰化**（提起 EX 技能卡进入子弹时间瞄准瞬间，引擎将非高亮层明度压暗至 **`V ≈ 90–95`**）；
+   - **UI 同层 Z 轴局部切条**：当靠近镜头（`y` 更大）队友头顶的五边形 Buff/Debuff 图标或换弹/台词气泡从中间切断或盖住后排队友血条一端时，仍按左右边框几何延续标出完整外框。
+3. **明确排除的非前排学生血条（严禁标为 `stu_h_bar`）**：
+   - **战术支援（T.S.）载具与召唤物/掩体**：如伊吕波「虎丸」坦克血条（宽达 **`~92 px`**，约为学生条 `1.7×`，带金色外框与底部黄色持续时间条）、诗羽炮台、佩洛洛分身、椿/泳装静子掩体；
+   - **总力战/决战机制物与敌方血条**：如耶索德灯笼柱（`~60–76 px` 粉/蓝条）、耶罗尼穆斯绿/红圣遗物灯笼、格里高利唱诗班、提菲瑞召唤小怪及画面顶部 Boss 巨型血条 HUD。
+
+### 浓烟遮挡帧、`跳过本帧` 与 `0 框负样本` 三态判定表
+
+由于 `export_yolo_split.py` 按单帧导出统一多类别标签文件，且 `QA-06_EMPTY_COMBAT_FN` 会拦截战斗 HUD 期间的异常空帧，遇到特效遮挡与过场画面时必须按以下三态决策执行：
+
+```mermaid
+flowchart TD
+  Frame["待标注帧 (1280×720)"] --> CheckHUD{"处于正常战斗 COMBAT_HUD ?<br/>(非全屏 2D EX 动画 / 黑屏转场)"}
+  CheckHUD -->|"否 (0 角色身体且 0 学生血条)"| ZeroNeg["点击 [0 框负样本]<br/>label_source = HUMAN_VERIFIED (2), 0 框<br/>导出为空 .txt 抑制 2D EX 立绘误检"]
+  CheckHUD -->|"是"| CheckBody{"是否有肉眼可辨识的<br/>学生 3D 身体特征 ?"}
+  CheckBody -->|"是 (常规/局部遮挡)"| BoxBoth["正常框选可见学生身体 char_body<br/>+ (若当前批次含血条) 全部可见 #12 stu_h_bar"]
+  CheckBody -->|"否 (100% 黑烟/爆炸白光完全吞没身体)"| CheckBar{"当前标注批次是否包含 #12 stu_h_bar<br/>且浓烟上方血条清晰可辨 ?"}
+  CheckBar -->|"是 (如 yesod_b01 f=42 黑烟帧)"| BarOnly["仅框选可见的 #12 stu_h_bar 完整外框 (0 个角色框)<br/>点击 [V] 核验：满足 QA-06 且自动充当全角色黑烟硬负样本!"]
+  CheckBar -->|"否 (纯角色标注批次，或全屏白光致血条亦不可见)"| Skip["点击 [跳过本帧]<br/>label_source = HUMAN_SKIP (3)<br/>不导出，杜绝把未标可见血条当背景负样本毒化模型"]
+```
+
+| 画面场景 | 标注动作与 `labels.pb` 状态 | 对 `AI 质检` 与 YOLO 训练的精确作用 |
+| --- | --- | --- |
+| **浓烟完全遮蔽身体、头顶血条清晰可见**（如 `yesod_b01 f=42`，且本批次启用 `stu_h_bar`） | **仅框选全部可见 `#12 · stu_h_bar` 完整外框（`0` 个角色身体框）**，按 `[V]` 核验为 `HUMAN_VERIFIED (2)` | `box_counts > 0` 自然通过 `QA-06`；同一张图在多类联合训练中既提供浓烟上的 `stu_h_bar` 正样本，又自动为所有学生角色通道提供高价值**浓烟硬负样本（Hard Negative）** |
+| **浓烟/强闪光完全遮蔽身体**（纯角色标注批次未标 `stu_h_bar`，或激光炸裂白光 `f=28..35` 连血条亦洗白不可见） | 点击 **`跳过本帧`**（`label_source = HUMAN_SKIP (3)`） | `export_yolo_split.py` 与 `QA-01..07` 整帧跳过；避免因未框画面中的可见血条而在后续引入 `stu_h_bar` 时将其误判为背景负样本 |
+| **全屏 2D EX 技能特写 / 过场转场**（`NO_HUD_ANIM`，画面中**既无 3D 角色身体又无学生血条**） | 点击 **`0 框负样本`**（`label_source = HUMAN_VERIFIED (2)`，`valid_mask` 置 `0x10`，`0` 框） | 唯一合法的 `0` 框负样本来源；严禁在仍有可见血条的 `COMBAT_HUD` 浓烟帧上误点 `0 框负样本`（否则触发 `QA-06_EMPTY_COMBAT_FN` 错误并毒化血条召回率） |
+
+### 标注工作台快捷交互与 `AI 质检` 几何门禁
+
+- **工作台 `#12 · stu_h_bar` 置顶快捷胶囊与热键**：在 `baas-tauri` 战斗数据集标注器右侧面板「本场配队快捷栏 (`1–9`)」下方常驻置顶 **`#12 · stu_h_bar` 快捷胶囊**（单键热键 **`H`**，输入框失焦时生效），行为与配队角色键一致（选中已有框时一键重标为 `stu_h_bar`，未选中时切换当前绘制类别）；画布支持 `4–12 px` 超薄横条的四点框（`N`）/ 拖拽顺滑绘制，并以独立高亮配色与角色身体框视觉区分。
+- **远景总力战小人尺度放宽与 `stu_h_bar` 专属几何质检（`qa_and_views.py`，按 `1280×720` 等比归一化）**：
+  1. **远景巨型 Boss 小人放行（`QA-05B_BOX_SCALE_DRIFT`）**：耶索德、提菲瑞等大体型 Boss 拉远镜头下，合法前排 Q 版小人紧致框缩小至 **`25–35 × 36–50 px`**（约为常规主线 `82 × 123 px` 的 `0.35×`）。`QA-05B` 将角色框下限放宽至 **`>= 20 × 30 px`**，消除远景总力战假阳性告警并继续拦截误触微框。
+  2. **`#12 · stu_h_bar` 结构几何门禁（`QA-05C_HP_BAR_GEOMETRY`）**：取代早期无条件豁免，专门拦截三类血条错标（同时多实例匿名血条自动豁免 `QA-04B` 单例跳变告警）：
+     - 长宽比 `w_px / max(h_px, 1) < 3.0` 或高度 `h_px > 20 px`（或 `< 2.5 px`，误将角色身体或台词气泡标为 `stu_h_bar`）；
+     - 宽度 `w_px < 34 px`（仅框了残血绿色短截或被图标切断的半截条，未框满 `[左白框 .. 右白框]`）；
+     - 宽度 `w_px > 86 px`（误框了 `~92 px` 虎丸 T.S. 载具血条或顶部 Boss HUD 血条）。
+- **联合导出前的查漏**。缺条统计只发现有角色但完全没有血条的帧，不能发现四人只标一条等情况。检查无框全景、身体身份和每条完整外框。以 [MCP 和标注台的校准流程](./battle-recorder) 逐帧确认或用 `sample_ids` 排除不完整样本。
+
+---
+
+## 7. 多状态血条程序化合成与 `640×384` 小目标训练配方
+
+由于每帧存在 `4–6` 条前排血条，纯靠人工在数万帧上逐帧手绘超薄条不仅标注成本高达角色框的 `4–6` 倍，且在右端被红色 Debuff 图标覆盖时易产生人工边界抖动。生产训练采用「**UI 图集程序化多状态合成 + 少量真实难例微调 + 16:9 矩形输入小目标损失**」组合配方：
+
+1. **程序化多状态血条合成器（参考 `DeeperHealthBarsLeague` 范式）+ `200–300` 帧真实难例**：
+   - 按 `1280×720` 真实相机缩放比例（条宽 `45..74 px`）在干净战斗背景上自动渲染精确锁定 `[左白框 .. 右白框]` 真值的多状态学生血条：随机组合常规绿血、**80%–100% 纯白护盾**、扣血板岩灰底槽、威压侵蚀灰白段、**`V ≈ 90–95` EX 选牌瞄准暗屏压暗**，以及按 Y 轴 Z-order 随机叠加五边形 Buff/Debuff 图标与台词/表情气泡局部遮挡；同时粘贴不打标签的 `~92 px` 金框 T.S. 坦克条与 `~60–76 px` 粉/蓝/绿机制灯笼条作为显式硬负样本，最后辅以 `200–300` 帧人工核验的真实总力战难例完成域对齐。
+2. **`640×384`（16:9 矩形输入）+ `0.5 CIoU + 0.5 NWD` 小目标回归损失**：
+   - **消除 `43.75%` 黑边算力浪费**：将 `1280×720`（16:9）输入从旧版 `640×640` 正方形补黑边切换为 32 步长对齐的 **`640×384`** 矩形输入（Anchor 总数从 `8,400` 降至 `5,040`，推理提速约 `40%`，且必须保证训练 LetterBox 与 `BAAS_yolo.cpp` 预处理几何 1:1 对齐）。
+   - **跨亚网格（Sub-Stride-8）血条回归稳定化**：`5–8 px` 高的血条经 `0.5×` 下采样至 `640×384` 后仅有 `2.5–4.0 px` 高（不足 `P3` `stride = 8` 单个网格高度的一半，`1 px` 纵向偏移即可令传统 IoU 从 `1.0` 骤降至 `0.47`）。训练端将边框回归损失替换为 **`0.5 CIoU + 0.5 NWD`（Normalized Wasserstein Distance，归一化瓦瑟斯坦距离）** 并配合中心先验 TAL 正样本分配，在不改变 ONNX 输出张量排布、不引入任何新算子（100% 兼容 `BAAS_Cpp` 精简 Slim-ORT 与 `GROUP_NMS = 0.50`）的前提下显著提升超薄血条与远景 `25×36 px` 小人的定位精度。
+
+---
+
+## 8. 离线预标注专用粗分类定位模型规范（`student` 通用定位器）
+
+在扩充新实装学生与新 Boss 录制会话时（例如首批 `26` 局 CN 录制中包含大量尚未进入细粒度生产模型的学生），单纯依赖现网细粒度 `best.onnx` 的低阈值兜底（`agnostic_fallback_conf`）容易在**从未见过的角色**上出现漏检，而直接让多模态 VLM 裸回归检测框则往往边界偏松、难以稳定卡准「紧贴可见轮廓——包含可见光环、头发、躯干/鞋底及可见手持武器与伸出枪管，严格排除血条、UI 表情气泡、伤害数字、地面投影、枪火/技能粒子与邻近队友」的 BAAS 规范。为此，训练体系采用**「生产细粒度识别模型 + 离线粗分类通用定位模型」双轨解耦架构**。
+
+### 定位与双轨隔离铁律（严禁在生产多类模型中叠加 `person` / `student` 类）
+
+- **唯一职责定位**：粗分类定位模型**仅用于离线数据标注流水线中的未知角色候选定位**（为 `YoloModelManager` / `baas-annotator` 产出高召回、贴合规范的 `tier_b` 候选框），**绝不**写入 `battle_recordings/yolo_classes.yaml`，**绝不**合入 `BAAS_Cpp` 实机自动战斗生产模型，也不进入 `BAAS_Cpp/resources.lock.json` 端侧发版锁。
+- **为什么严禁在同一个多类 YOLO 模型里叠标 `person` / `student` 超类**：
+  1. **训练期 TAL 分配直接冲突**：Ultralytics YOLOv8 / YOLO11 的 `TaskAlignedAssigner`（`select_highest_overlaps`）强制 **1 个 Anchor 仅绑定 1 个 GT 框**并以 `one_hot` 构造分类监督。当同一坐标（`IoU = 1.0`）同时写入具体学生（如 `Mika`）与超类 `person` 时，`overlaps.argmax` 会恒定偏向排在前面的标签，导致另一类正样本归零；即使人为错位或随机打乱顺序，同一区域也会反复接收互相矛盾的 BCE 梯度（`Mika=1, person=0` vs `Mika=0, person=1`），双向拉低检测精度。
+  2. **推理期单标签解码吞噬具体角色**：`BAAS_Yolo_v8`（`BAAS_yolo.cpp` 的 `GROUP_NMS` / `WHOLE_NMS` / `NO_NMS`）与 `YoloModelManager` 默认按逐 Anchor `cv::minMaxLoc` / `argmax` 取唯一最高分类。样本量高出数十倍的 `person` 通道置信度极易压过具体学生（尤其在特效遮挡或换装角色上），在运行时直接吞噬具体学生预测，或在 `WHOLE_NMS` 下抑制同位置角色框。
+  3. **词表与评估失真**：向生产模型塞入虚拟超类会破坏 `yolo_classes.yaml` 与 SchaleDB `en_name` 的一一对应关系、扭曲验证集宏平均 `mAP` 选模，并增加端侧 `[1, 4 + nc, N]` 推理张量开销。
+
+### 样本分类方式与派生导出映射规则
+
+粗分类训练集**不维护独立标注副本**，完全由同一份 `.mcap + labels.pb` 真源在导出阶段按语义白名单动态归并生成（规划由 `export_yolo_split.py` / `baas-annotator export-yolo` 提供粗分类派生导出模式，并同样输出可审计的 `export_manifest.json`）：
+
+<Callout type="warn" title="严禁对原始多类导出无脑开启 Ultralytics single_cls=True">
+  根词表 `yolo_classes.yaml` 同时包含前排学生（如 `0..11, 14..16, 17+`）、超薄 UI 结构锚点（`12: stu_h_bar`）与 Boss 敌方单位（如 `13: Nighttime Nero`）。若直接开启 `single_cls=True` 将全表强行合并为 1 类，会把 `5×55 px` 血条横条与巨型 Boss 全部揉进学生身体通道，彻底破坏尺度先验与未知学生定位语义。必须按语义白名单显式映射。
+</Callout>
+
+| 粗分类导出通道 | 源类别归并规则（基于规范类名） | 频次门槛与准入条件 | 定位语义与处理说明 |
+| --- | --- | --- | --- |
+| **`0: student`**（必选核心类） | 全部命中 SchaleDB 学生名录 `students_index_5lang.json` 的前排学生身体框（`char_body`）统一重映射为 `0` | **零长尾门槛（等价 `min_boxes = 1`）**：哪怕全库仅有几框的新实装/稀有学生也全部汇入正样本池 | 学习跨角色的通用 3D Q 版轮廓、头身比、光环与站姿，专门面向未见角色定位 |
+| **`1: stu_h_bar`**（条件联合类） | 精确匹配 `#12 · stu_h_bar` 完整物理外框 | **仅当所选 `sample_ids` 均已完成全量血条回填**（`frames_missing_hp_bars_with_chars == 0`）时启用；否则整类跳过，仅导出单类 `0: student` | 避免早期纯角色旧样本上数千条未标可见血条变成假阴性背景，同时在血条齐备批次支持单次前向同步输出学生与血条定位 |
+| **显式排除的负类实体**（不归入 `student`） | Boss / 敌方单位（如 `13: Nighttime Nero`）、T.S. 战术载具（如虎丸坦克）、召唤物/掩体与机制灯笼 | 默认在纯 `student` 导出时**直接剥离其标签框但保留该帧**（作为 `student` 的真实背景负样本）；仅当未来需单独预标 Boss 时另立独立 `boss` 粗类，绝不并入 `student` | 这些实体本就不是前排学生，保留无框背景反而能教会 `student` 定位器不向 Boss 与召唤物误报假阳性 |
+
+### 样本准入、防污染与训练/评测配方
+
+1. **全员标齐准入红线（严禁喂入局部漏标帧）**：
+   - 仅允许导出 `HUMAN_VERIFIED (2)` 且画面中**所有未重度遮挡的前排学生均已完整标注**的帧；严禁将「仅标了已知学生、漏标同场未知新学生」的半标帧纳入粗定位训练集，否则画面中清晰可见却未打框的新学生会被当作背景惩罚，直接摧毁对未知角色的召回率。
+   - **浓烟帧与 `0` 框负样本沿用第 6 节三态口径**：
+     - `NO_HUD_ANIM` 全屏 2D EX 特写 / 过场转场（确认 `0` 框）始终保留为空 `.txt` 纯负样本；
+     - 100% 浓烟遮蔽角色身体但血条清晰可见的已核验帧（`0` 个角色身体框 + 可见 `stu_h_bar`），在联合粗定位模式下作为 `stu_h_bar` 正样本与 `student` 浓烟硬负样本保留，在纯 `student` 模式下亦保留为空 `.txt` 浓烟硬负样本（仍严禁对不可见身体插值回灌）；
+     - `HUMAN_SKIP (3)` 与未核验草稿帧一律排除。
+2. **外观脱敏训练配方**：
+   - 输入几何沿用 **`640×384`（16:9 矩形输入）**（联合 `stu_h_bar` 时叠加第 7 节的 **`0.5 CIoU + 0.5 NWD`** 回归损失）。
+   - **强化色彩与外观扰动**：粗定位器无须依赖发色或服色区分身份，训练时应适度调大 **`hsv_h` / `hsv_s` / `hsv_v`** 色相与明度抖动并保持 Mosaic / Scale 增强，抑制模型死记已知学生配色，强迫其泛化到 Q 版身体结构与光环特征。
+3. **未见角色留出验证（Unseen-Student Holdout）**：
+   - 除常规按会话时间尾部切分（`--val-ratio 0.15`）监控定位 `mAP` 外，离线验收粗定位模型时应单独保留若干会话/角色作为 **Unseen-Student Holdout**（训练集完全不包含该角色），专门度量对**完全未见过的新学生**的 Recall 与框边界贴合度（IoU / 像素偏移）。
+
+### 离线预标注协同闭环（粗定位 + 细识别 + `formation` 约束）
+
+```mermaid
+flowchart LR
+  Frame["待预标战斗帧 (1280×720)<br/>+ SampleMetadata.formation"] --> Fine["生产细粒度 .onnx<br/>识别已知编队内学生 → Tier-A"]
+  Frame --> Coarse["离线粗分类定位 .onnx<br/>(0: student, 可选 1: stu_h_bar)"]
+  Fine --> Merge["IoU 去重合并 (YoloModelManager)"]
+  Coarse -->|"剔除已被 Tier-A 覆盖的框"| Merge
+  Merge --> TierB["剩余未认领 student 框 → 高召回 Tier-B 候选"]
+  TierB --> ID["极小候选集身份归属<br/>剩余 1–3 名未认领 formation 学生<br/>+ SchaleDB 立绘参考 / VLM 选择题 / 4-DoF 追踪"]
+  ID --> Draft["写入 AUTO_PRELABEL (1) 或暂存 ai_review.json<br/>交由人工逐帧核验升格为 HUMAN_VERIFIED (2)"]
+```
+
+- 通过该解耦链路，**未知新学生的框坐标直接由符合 BAAS 几何规范的粗定位 YOLO 给出**，VLM 与人工复核只需在当前编队剩余极少数未认领学生中做身份判定，既免去 VLM 裸回归框偏移，又能在每轮人工核验回流后同步反哺下一代细粒度生产模型与粗定位模型。
