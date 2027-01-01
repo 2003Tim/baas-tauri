@@ -6,6 +6,7 @@ import {
   ArrowDown,
   ArrowRight,
   Bot,
+  Database,
   FileCode2,
   FolderOpen,
   GitBranch,
@@ -70,12 +71,17 @@ import {
   useAutoFightRuntimeStore,
 } from "@/store/useAutoFightRuntimeStore";
 import {
+  AUTOFIGHT_ANNOTATION_OPEN_EVENT,
   AUTOFIGHT_OPEN_EVENT,
   useAutoFightWorkbenchStore,
 } from "@/store/useAutoFightWorkbenchStore";
 import { serverMap } from "@/shared/GlobalUtilities";
 import { useWebSocketStore } from "@/store/WebsocketStore";
 import type { ProfileProps } from "@/types/app";
+
+const LazyAnnotationWorkbench = React.lazy(
+  () => import("@/features/auto-fight/annotation/AnnotationWorkbench")
+);
 
 type ActiveSelection =
   | { readonly source: "sample"; readonly id: string }
@@ -114,6 +120,8 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
   const { activeProfile } = useApp();
   const effectiveProfileId = profileId ?? activeProfile?.id ?? "default";
 
+  const raidSubMode = useAutoFightWorkbenchStore((s) => s.raidSubMode);
+  const setRaidSubMode = useAutoFightWorkbenchStore((s) => s.setRaidSubMode);
   const uploadedWorkflows = useAutoFightWorkbenchStore((s) => s.uploadedWorkflows);
   const upsertUploadedWorkflow = useAutoFightWorkbenchStore((s) => s.upsertUploadedWorkflow);
   const consumeRequestedWorkflow = useAutoFightWorkbenchStore(
@@ -370,9 +378,22 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
       void selectLocalWorkflow(slug);
     };
     handleRequested();
+    const handleAnnotationRequested = () => {
+      setRaidSubMode("annotation");
+    };
     window.addEventListener(AUTOFIGHT_OPEN_EVENT, handleRequested);
-    return () => window.removeEventListener(AUTOFIGHT_OPEN_EVENT, handleRequested);
-  }, [consumeRequestedWorkflow, openAuthoringDocument, selectLocalWorkflow, selectWorkflow]);
+    window.addEventListener(AUTOFIGHT_ANNOTATION_OPEN_EVENT, handleAnnotationRequested);
+    return () => {
+      window.removeEventListener(AUTOFIGHT_OPEN_EVENT, handleRequested);
+      window.removeEventListener(AUTOFIGHT_ANNOTATION_OPEN_EVENT, handleAnnotationRequested);
+    };
+  }, [
+    consumeRequestedWorkflow,
+    openAuthoringDocument,
+    selectLocalWorkflow,
+    selectWorkflow,
+    setRaidSubMode,
+  ]);
 
   const profileServer = useWebSocketStore((state) => {
     const configured = state.configStore[effectiveProfileId]?.server;
@@ -600,6 +621,20 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
     );
   }, [activeWorkflow, normalizedSearch]);
 
+  if (raidSubMode === "annotation") {
+    return (
+      <React.Suspense
+        fallback={
+          <div className="auto-fight-workspace flex h-full min-h-[540px] min-w-0 flex-1 items-center justify-center rounded-xl border border-border bg-card p-8 text-xs text-muted-foreground">
+            {t("autofight.annotation.loadingWorkbench")}
+          </div>
+        }
+      >
+        <LazyAnnotationWorkbench onSwitchToWorkflows={() => setRaidSubMode("workflow")} />
+      </React.Suspense>
+    );
+  }
+
   return (
     <div
       className={`auto-fight-workspace flex h-full min-h-[540px] min-w-0 flex-1 flex-col overflow-hidden rounded-xl border bg-card text-foreground ${
@@ -694,6 +729,15 @@ const AutoFightPage: React.FC<ProfileProps> = ({ profileId }) => {
 
         {/* Center View Mode Switcher & Authoring Controls */}
         <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setRaidSubMode("annotation")}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-sky-500/40 bg-sky-500/10 px-2.5 py-1 text-xs font-medium text-sky-700 transition-colors hover:bg-sky-500/20 dark:text-sky-300"
+          >
+            <Database className="size-3.5" aria-hidden="true" />
+            <span>{t("autofight.annotation.openAnnotatorBtn")}</span>
+          </button>
+
           <div className="flex items-center rounded-lg border border-border bg-background p-0.5">
             <button
               type="button"
